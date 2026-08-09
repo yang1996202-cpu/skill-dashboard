@@ -403,6 +403,11 @@ def _install_one(selected_dir, clone_dir, target, owner, repo, ref, clean_url, p
         # Write metadata
         write_source_metadata(dest_dir, f"{owner}/{repo}", ref, selected_rel, clean_url, installed_commit)
 
+        # The directory may have a 24h upstream result cached under its old
+        # installed commit.  Drop only this skill's entry so an update can be
+        # verified immediately without clearing every skill's cache.
+        invalidate_upstream_hash_cache(dest_dir)
+
         output = f"安装到 {target}/{selected_name}\n来源: {owner}/{repo}@{ref}"
         if selected_rel:
             output += f"\n子目录: {selected_rel}"
@@ -802,6 +807,21 @@ def clear_upstream_hash_cache():
         UPSTREAM_HASH_CACHE_FILE.unlink(missing_ok=True)
     except Exception:
         pass
+
+
+def invalidate_upstream_hash_cache(skill_dir):
+    """Invalidate one skill's 24h upstream result after install/update.
+
+    Updating a skill also records its new content hash. Without removing the
+    old upstream result, the next status check sees "content unchanged" and
+    can reuse the pre-update `outdated` result for 24 hours.
+    """
+    key = _hash_key(skill_dir)
+    if key not in _upstream_hash_cache:
+        return False
+    del _upstream_hash_cache[key]
+    _save_upstream_hash_cache()
+    return True
 
 
 # 启动时加载落盘缓存

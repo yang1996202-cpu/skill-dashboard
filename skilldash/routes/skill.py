@@ -271,7 +271,6 @@ class SkillRoutes:
         if query.get("target", [""])[0]:
             target = query["target"][0]
         result = update_skill(name, target)
-        self._json_response(result)
         status = "ok" if result.get("ok") or result.get("success") else "failed"
         self._log_history(
             "update",
@@ -286,7 +285,8 @@ class SkillRoutes:
         # 复用 check_upstream_status 拿真实最新状态(installed/latest/status),
         # 不手动拼字段(避免和真实检测对不上)。复用 attach 的 patch 模式但改 upstream 字段。
         if status == "ok":
-            self._patch_scan_cache_update(name, target)
+            result["cache_synced"] = self._patch_scan_cache_update(name, target)
+        self._json_response(result)
 
     def _patch_scan_cache_update(self, name, target):
         """update 成功后 patch scan-result.json 的 upstream_sources 这条,
@@ -301,13 +301,29 @@ class SkillRoutes:
             cf = CACHE_DIR / "scan-result.json"
             if not cf.exists():
                 return
-            skill_dir = Path(target).expanduser().resolve() / name
+            target_path = Path(target).expanduser()
+            # Upstream cards pass canonical_dir (the complete skill path),
+            # while other callers pass the parent skills directory. Normalize
+            # both shapes before checking and patching the cached record.
+            if target_path.name == name and (target_path / "SKILL.md").exists():
+                skill_dir = target_path.resolve()
+            else:
+                skill_dir = (target_path / name).resolve()
+            if skill_dir.is_symlink():
+                skill_dir = skill_dir.resolve()
             up = check_upstream_status(skill_dir)
             data = json.loads(cf.read_text("utf-8"))
             parent = str(skill_dir.parent)
             changed = False
             for u in data.get("upstream_sources", []):
-                if u.get("name") == name and u.get("dir") == parent:
+                cached_parent = None
+                if u.get("dir"):
+                    cached_parent = Path(u["dir"]).expanduser().resolve()
+                cached_canonical = None
+                if u.get("canonical_dir"):
+                    cached_canonical = Path(u["canonical_dir"]).expanduser().resolve()
+                if (u.get("name") == name
+                        and (cached_parent == skill_dir.parent or cached_canonical == skill_dir)):
                     u["status"] = up.get("status", "unknown")
                     u["installed_commit"] = up.get("installed_commit", "")
                     u["latest_commit"] = up.get("latest_commit", "")
@@ -320,8 +336,9 @@ class SkillRoutes:
                     break
             if changed:
                 cf.write_text(json.dumps(data, ensure_ascii=False), "utf-8")
+            return changed
         except Exception:
-            pass
+            return False
 
     def _fix_skill(self, name):
         """Fix a skill issue."""

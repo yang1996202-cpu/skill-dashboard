@@ -889,7 +889,14 @@ async function updateUpstream(name,ev,dir){
   try{
     const url=dir?`/api/skill/${name}/update?target=${encodeURIComponent(dir)}`:`/api/skill/${name}/update`;
     const r=await fetch(url,{method:'PATCH'});const d=await r.json();
-    if(d.ok){toast(`${name} 已更新`);invalidateTargetsCache();await loadData()}else toast(d.error||'更新失败','error')}
+    if(d.ok){
+      invalidateTargetsCache();
+      await loadData();
+      await loadCachedScanResult();
+      if(typeof renderUpstreamView==='function')renderUpstreamView();
+      if(d.cache_synced===false)toast(`${name} 已更新，但上游状态缓存同步失败；请重新检测`,'error');
+      else toast(`${name} 已更新`);
+    }else toast(d.error||'更新失败','error')}
   catch(e){toast('更新失败: '+e.message,'error')}
   finally{btn.disabled=false;btn.textContent=source==='vercel-lock'?'NPX 更新':source==='git-remote'?'Git 更新':'更新'}
 }
