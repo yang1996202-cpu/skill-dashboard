@@ -23,7 +23,7 @@ steal 装的写 meta → 永久可追溯；不留痕的变 unknown。**装的方
 
 `detect_source_local`（`source_ops.py`）把三信号读取抽成纯本地函数：只读 `.skill-source.env` / `.git origin` / `.skill-lock.json`，命中第一个就停，**绝不调网络**。返回 `{source, repo, ref, subdir}`，`source ∈ steal-meta / git-remote / vercel-lock / unknown`。
 
-扫描默认就能跑（0 API），结果通过 `source_status` 字段喂给前端「待补来源」tab（见第 7 节第 6 条）。
+扫描默认就能跑（0 API），结果通过 `source_status` 字段喂给前端「可补来源」tab（见第 7 节第 6 条）。
 
 ## 2. 补来源分层策略（兜底链）
 
@@ -101,8 +101,17 @@ steal 和 npx 都是"装的留痕"正向机制（steal 写 `.skill-source.env`�
 2. ✅ **主仓库多候选** → 合集勾选弹窗（install_skill 批量 clone 复用 + renderStealPicker，默认勾当前 target 内未装的）
 3. ✅ **npx 安装入口**（install_skill_npx 包装 skills CLI，防注入三道，-g 用户级）
 4. ✅ 按内容 code search 通用层（`skilldash/code_search.py` 多片段召回 + hash 确认 + 无 token 降级；POST `/api/code-search`）
-5. ✅ unknown skill"补来源"入口（skill 详情页"补上游来源" → 召回+hash 确认 → 写 `.skill-source.env`；POST `/api/attach-source`；写完清 upstream 短路缓存避免复用旧 unknown 结果）
-6. ✅ **recover 数据流打通**：`detect_source_local`（纯本地，0 API）→ `/api/scan-run` 响应 `source_status` 字段（每技能 `{name, dir, source, repo}`，**跟随"开始整理"选定范围**，只收 `category=user/project`，排除货架/缓存/vendor/builtin——这些本就没单个来源留痕，也不该让用户补）→ 前端「待补来源」tab 列出 `source=unknown` 的 skill（该 tab 现归「上游检测」视图，已从 issues 页拆出）。范围一致性：与同名/上游/变更 tab 同源（都来自用户勾选的目录），选"当前目录"只看当前目录的缺来源 skill。
+5. ✅ unknown skill"补来源"入口（skill 详情页"补上游来源" → 召回+clone/hash 确认 → 内容一致时把仓库 HEAD 写成 `installed_commit` 基线；内容不一致时必须确认，随后快照旧目录并覆盖安装。只登记来源但没有 commit 的旧记录归 `baseline_unknown`，不得判为 `outdated`）
+6. ✅ **recover 数据流打通并收窄待办**：`detect_source_local`（纯本地，0 API）→ `/api/scan-run` 响应 `source_status` 字段（每技能 `{name,dir,source,repo,recovery_actionable,recovery_scope}`，跟随选定范围）。数据层仍保留 `category=user/project` 行供详情查看，但「可补来源」只列 `active-root/user-root` 内 `source=unknown` 且非软链接农场的 skill；项目集、应用资源、临时目录按外层目录管理，不再逐项灌入人工待办。旧扫描缓存没有新字段时，前端用 targets 能力桶即时重算，无需先重扫才能降噪。
+
+### 版本状态口径
+
+- `current`：本地安装 commit 与上游最新 commit 相同。
+- `outdated`：两端 commit 都已知且不同，才允许单项更新或一键更新。
+- `baseline_unknown`：来源已知，但本地安装 commit 缺失；需“建立基线”。
+- `unknown`：来源和本地基线已知，但查询未完成；界面用 `error_kind` 区分 Token/私库权限、网络、API 限流、上游路径已删除或改名、普通查询失败。失败结果不缓存 24 小时，修好权限或网络后下次检测会真实重试。
+
+界面统计统一按 `canonical_dir` 去重；多个 Agent 指向同一真实 skill 时显示副本数，不重复计入一键更新。一键更新仅消费 Dashboard 管理的用户根和项目集；宿主内置、插件、app-embedded 以及 WorkBuddy/CodeBuddy 自管根仍展示检测结论，但不提供覆盖更新。一键更新再按 `repo@ref` 合并：同一合集仓库只 clone 一次、失败自动重试一次，然后复用下载结果分别更新不同目标目录；每个 skill 仍单独留快照，完整失败项和原因可展开查看。
 
 ## 8. app 自管宿主（WorkBuddy / CodeBuddy）：dashboard 只读旁观
 

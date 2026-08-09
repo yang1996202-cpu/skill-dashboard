@@ -9,14 +9,34 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import threading
 import time
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 
 from skilldash.content_hash import record_content_hash
-from skilldash.discovery import _agent_from_path, _is_skill_entry
+from skilldash.discovery import _agent_from_path, _classify_skill_dir_detail, _is_skill_entry
 from skilldash.paths import CACHE_DIR
-from skilldash.source_ops import check_upstream_status, create_snapshot, update_skill
+from skilldash.source_ops import (
+    check_upstream_status,
+    create_snapshot,
+    update_skill,
+    update_skills_batch,
+)
+
+
+_SCAN_CACHE_UPDATE_LOCK = threading.Lock()
+
+
+def _dashboard_managed_update_dir(detail):
+    """Whether Dashboard may overwrite skills in this directory via batch update."""
+    if detail.get("package_role") == "buddy-user-root":
+        return False
+    if detail.get("layer") in (
+            "app-embedded", "vendor-bundled", "plugin-marketplace",
+            "plugin-cache", "package-cache", "shared-link"):
+        return False
+    return detail.get("category") in ("user", "project")
 
 
 class SkillRoutes:
@@ -270,11 +290,16 @@ class SkillRoutes:
         query = parse_qs(urlparse(self.path).query)
         if query.get("target", [""])[0]:
             target = query["target"][0]
+        target_path = Path(target).expanduser()
+        if target_path.name == name:
+            history_skill_path = target_path.resolve()
+        else:
+            history_skill_path = (target_path / name).resolve()
         result = update_skill(name, target)
         status = "ok" if result.get("ok") or result.get("success") else "failed"
         self._log_history(
             "update",
-            paths=[str(Path(target).expanduser().resolve() / name)],
+            paths=[str(history_skill_path)],
             count=1 if status == "ok" else 0,
             source="update_upstream",
             status=status,
@@ -286,6 +311,79 @@ class SkillRoutes:
         # 不手动拼字段(避免和真实检测对不上)。复用 attach 的 patch 模式但改 upstream 字段。
         if status == "ok":
             result["cache_synced"] = self._patch_scan_cache_update(name, target)
+        self._json_response(result)
+
+    def _update_upstream_batch(self):
+        """POST /api/upstream/batch-update — clone each repo/ref once.
+
+        The browser sends canonical skill paths from the last upstream scan.
+        Validate every row before handing it to the pure batch updater, then
+        synchronize successful rows back into scan-result.json so refreshing
+        the page immediately reflects the new local baseline.
+        """
+        body = self._read_json() or {}
+        raw_items = body.get("items")
+        if not isinstance(raw_items, list) or not raw_items:
+            self._json_response({"ok": False, "error": "没有可更新的 skill"}, status=400)
+            return
+        if len(raw_items) > 200:
+            self._json_response({"ok": False, "error": "单次最多更新 200 个 skill"}, status=400)
+            return
+
+        home = Path.home().resolve()
+        items = []
+        for row in raw_items:
+            name = self._validate_skill_name(str((row or {}).get("name", "")))
+            target = str((row or {}).get("target", "")).strip()
+            if not name or not target:
+                self._json_response({"ok": False, "error": "批量更新参数不完整"}, status=400)
+                return
+            try:
+                resolved = Path(target).expanduser().resolve()
+                if not resolved.is_relative_to(home):
+                    raise ValueError
+            except (OSError, ValueError):
+                self._json_response({"ok": False, "error": "更新路径必须位于用户目录下"}, status=403)
+                return
+            skill_path = resolved if resolved.name == name else resolved / name
+            parent_dir = skill_path.parent
+            if not _dashboard_managed_update_dir(_classify_skill_dir_detail(parent_dir)):
+                self._json_response({
+                    "ok": False,
+                    "error": f"{name} 属于宿主/插件管理目录，Dashboard 不执行覆盖更新",
+                }, status=403)
+                return
+            items.append({"name": name, "target": target})
+
+        result = update_skills_batch(items)
+        synced = 0
+        for row in result.get("results", []):
+            if not row.get("ok"):
+                continue
+            row["cache_synced"] = self._patch_scan_cache_update(
+                row.get("name", ""), row.get("target", ""),
+            )
+            if row["cache_synced"]:
+                synced += 1
+        result["cache_synced_count"] = synced
+
+        succeeded = [row for row in result.get("results", []) if row.get("ok")]
+        failed = [row for row in result.get("results", []) if not row.get("ok")]
+        self._log_history(
+            "update",
+            paths=[row.get("target", "") for row in succeeded],
+            count=len(succeeded),
+            source="update_upstream_batch",
+            status="ok" if not failed else ("partial" if succeeded else "failed"),
+            detail={
+                "requested": len(items), "updated": len(succeeded),
+                "failed": len(failed), "repositories": result.get("repository_count", 0),
+                "failures": [
+                    {"name": row.get("name", ""), "error": row.get("error", "")}
+                    for row in failed
+                ],
+            },
+        )
         self._json_response(result)
 
     def _patch_scan_cache_update(self, name, target):
@@ -300,7 +398,7 @@ class SkillRoutes:
         try:
             cf = CACHE_DIR / "scan-result.json"
             if not cf.exists():
-                return
+                return True
             target_path = Path(target).expanduser()
             # Upstream cards pass canonical_dir (the complete skill path),
             # while other callers pass the parent skills directory. Normalize
@@ -312,31 +410,43 @@ class SkillRoutes:
             if skill_dir.is_symlink():
                 skill_dir = skill_dir.resolve()
             up = check_upstream_status(skill_dir)
-            data = json.loads(cf.read_text("utf-8"))
-            parent = str(skill_dir.parent)
-            changed = False
-            for u in data.get("upstream_sources", []):
-                cached_parent = None
-                if u.get("dir"):
-                    cached_parent = Path(u["dir"]).expanduser().resolve()
-                cached_canonical = None
-                if u.get("canonical_dir"):
-                    cached_canonical = Path(u["canonical_dir"]).expanduser().resolve()
-                if (u.get("name") == name
-                        and (cached_parent == skill_dir.parent or cached_canonical == skill_dir)):
-                    u["status"] = up.get("status", "unknown")
-                    u["installed_commit"] = up.get("installed_commit", "")
-                    u["latest_commit"] = up.get("latest_commit", "")
-                    u["ahead_by"] = up.get("ahead_by", 0)
-                    u["source"] = up.get("source", u.get("source", "steal-meta"))
-                    u["repo"] = up.get("repo", u.get("repo", ""))
-                    u["is_symlink"] = up.get("is_symlink", False)
-                    u["canonical_dir"] = up.get("canonical_dir", str(skill_dir))
-                    changed = True
-                    break
-            if changed:
-                cf.write_text(json.dumps(data, ensure_ascii=False), "utf-8")
-            return changed
+            # Batch update runs up to three requests concurrently. Serialize
+            # the read-modify-write section so one completed status cannot
+            # overwrite another request's cache patch.
+            with _SCAN_CACHE_UPDATE_LOCK:
+                data = json.loads(cf.read_text("utf-8"))
+                changed = False
+                for u in data.get("upstream_sources", []):
+                    cached_parent = None
+                    if u.get("dir"):
+                        cached_parent = Path(u["dir"]).expanduser().resolve()
+                    cached_canonical = None
+                    if u.get("canonical_dir"):
+                        cached_canonical = Path(u["canonical_dir"]).expanduser().resolve()
+                    if (u.get("name") == name
+                            and (cached_parent == skill_dir.parent or cached_canonical == skill_dir)):
+                        u["status"] = up.get("status", "unknown")
+                        u["installed_commit"] = up.get("installed_commit", "")
+                        u["latest_commit"] = up.get("latest_commit", "")
+                        u["ahead_by"] = up.get("ahead_by", 0)
+                        u["error"] = up.get("error", "")
+                        u["source"] = up.get("source", u.get("source", "steal-meta"))
+                        u["repo"] = up.get("repo", u.get("repo", ""))
+                        u["ref"] = up.get("ref", u.get("ref", "main"))
+                        u["subdir"] = up.get("subdir", u.get("subdir", ""))
+                        u["url"] = up.get("url", u.get("url", ""))
+                        # Preserve row-specific symlink metadata while syncing
+                        # every cached copy that points at the same real skill.
+                        if "is_symlink" not in u:
+                            u["is_symlink"] = up.get("is_symlink", False)
+                        if not u.get("canonical_dir"):
+                            u["canonical_dir"] = up.get("canonical_dir", str(skill_dir))
+                        changed = True
+                if changed:
+                    tmp = cf.with_suffix(".tmp")
+                    tmp.write_text(json.dumps(data, ensure_ascii=False), "utf-8")
+                    tmp.replace(cf)
+                return changed
         except Exception:
             return False
 

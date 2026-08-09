@@ -182,7 +182,8 @@ def list_repo_skills(source_url, local_skill_dir=None):
     索引延迟,但 clone 照样解析)。复用 parse_github_url + clone(DRY,与 install_skill
     共用解析层,不重复造)。
 
-    Returns: {ok, repo, skills:[{name, subdir, hash, match}], local_hash} 或 {ok:False, error}
+    Returns: {ok, repo, ref, commit,
+              skills:[{name, subdir, hash, match}], local_hash} 或 {ok:False, error}
     """
     import hashlib
     parsed = parse_github_url(source_url)
@@ -199,6 +200,11 @@ def list_repo_skills(source_url, local_skill_dir=None):
         r = subprocess.run(clone_cmd, capture_output=True, text=True, timeout=60)
         if r.returncode != 0:
             return {"ok": False, "error": f"git clone 失败: {(r.stderr or r.stdout)[-200:]}"}
+        commit_res = subprocess.run(
+            ["git", "-C", str(clone_dir), "rev-parse", "HEAD"],
+            capture_output=True, text=True, timeout=10,
+        )
+        commit = commit_res.stdout.strip() if commit_res.returncode == 0 else ""
         search_dir = clone_dir / subdir if subdir else clone_dir
         found = []
         if subdir and (search_dir / "SKILL.md").exists():
@@ -222,7 +228,8 @@ def list_repo_skills(source_url, local_skill_dir=None):
                 sub = ""
             skills.append({"name": name, "subdir": sub, "hash": h[:16],
                            "match": bool(local_hash and h == local_hash)})
-        return {"ok": True, "repo": f"{owner}/{repo}", "skills": skills,
+        return {"ok": True, "repo": f"{owner}/{repo}", "ref": ref,
+                "commit": commit, "skills": skills,
                 "local_hash": (local_hash or "")[:16]}
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -364,18 +371,14 @@ def _install_one(selected_dir, clone_dir, target, owner, repo, ref, clean_url, p
         selected_name = preferred_name or selected_dir.name
         selected_rel = str(selected_dir.relative_to(clone_dir)) if selected_dir != clone_dir else ""
 
-        # Get installed commit
+        # Baseline and upstream comparison must use the same dimension: ref HEAD.
+        # A subdirectory's last-touch commit can be older than HEAD in collection
+        # repos, which would make a freshly updated skill look permanently stale.
         commit_res = subprocess.run(
-            ["git", "-C", str(clone_dir), "log", "-1", "--format=%H", "--", selected_rel],
+            ["git", "-C", str(clone_dir), "rev-parse", "HEAD"],
             capture_output=True, text=True, timeout=10,
         )
-        installed_commit = commit_res.stdout.strip() or ""
-        if not installed_commit:
-            commit_res = subprocess.run(
-                ["git", "-C", str(clone_dir), "rev-parse", "HEAD"],
-                capture_output=True, text=True, timeout=10,
-            )
-            installed_commit = commit_res.stdout.strip()
+        installed_commit = commit_res.stdout.strip() if commit_res.returncode == 0 else ""
 
         dest_dir = target / selected_name
         # Path safety: dest must stay inside target
@@ -460,24 +463,61 @@ def check_upstream_status(skill_dir):
         cached = _upstream_hash_cache.get(key)
         now = time.time()
         if (current_hash and stored_hash == current_hash
-                and cached and (now - cached[0]) < _upstream_hash_cache_ttl):
+                and cached and (now - cached[0]) < _upstream_hash_cache_ttl
+                and cached[1].get("status") != "unknown"):
             # 内容没变 + 缓存未过期 → 复用,标 cached
-            result = dict(cached[1])
+            result = _normalize_upstream_result(dict(cached[1]))
             result["upstream_cached"] = True
             return result
         # 否则走真实查询;查询后若内容相对存档没变,把结果回写缓存
-        result = _check_upstream_status_raw(skill_dir)
-        if current_hash and stored_hash == current_hash:
+        result = _normalize_upstream_result(_check_upstream_status_raw(skill_dir))
+        if (current_hash and stored_hash == current_hash
+                and result.get("status") != "unknown"):
             _upstream_hash_cache[key] = (now, result)
             _save_upstream_hash_cache()
+        elif cached and cached[1].get("status") == "unknown":
+            # 查询失败通常是网络、权限或上游路径的临时问题。不能像已确认的
+            # current/outdated 一样缓存 24h，否则用户修好 Token 或网络后仍会
+            # 一直看到旧失败，除非手工清缓存。
+            _upstream_hash_cache.pop(key, None)
+            _save_upstream_hash_cache()
         return result
-    return _check_upstream_status_raw(skill_dir)
+    return _normalize_upstream_result(_check_upstream_status_raw(skill_dir))
+
+
+def _normalize_upstream_result(result):
+    """Migrate legacy cached rows that treated a missing baseline as outdated.
+
+    The disk cache survives server restarts for 24 hours. Code changes alone do
+    not invalidate those rows, so normalize them on every read until old cache
+    entries naturally expire.
+    """
+    if (result.get("repo") and not result.get("installed_commit")
+            and result.get("source") == "steal-meta"):
+        result["status"] = "baseline_unknown"
+        result["ahead_by"] = None
+        result["error"] = "已记录来源，但未保存本地安装基线"
+    return result
+
+
+def _upstream_error_kind(message):
+    """Classify a user-facing upstream error without changing status semantics."""
+    text = message or ""
+    if "路径不存在" in text:
+        return "upstream-path-missing"
+    if "Token" in text or "HTTP 401" in text or "HTTP 404" in text:
+        return "access"
+    if "限流" in text:
+        return "rate-limit"
+    if "网络" in text or "超时" in text or "SSL" in text or "DNS" in text:
+        return "network"
+    return "query"
 
 
 def _check_upstream_status_raw(skill_dir):
     """Check if a skill is behind its upstream GitHub source. (real GitHub query)
 
-    Returns: {"status": "current"|"outdated"|"unknown", "installed_commit": str,
+    Returns: {"status": "current"|"outdated"|"baseline_unknown"|"unknown", "installed_commit": str,
               "latest_commit": str, "repo": str, "ahead_by": int, "error": str,
               "source": "steal-meta"|"git-remote"|"vercel-lock"|"unknown"}
     """
@@ -516,17 +556,30 @@ def _check_upstream_status_raw(skill_dir):
                         )
                         local_commit = lr.stdout.strip() if lr.returncode == 0 else ""
                         # Query GitHub API for latest
-                        latest = _github_latest_commit(f"{owner}/{repo}", ref, subdir)
-                        result = {"source": "git-remote", "repo": f"{owner}/{repo}", "is_symlink": is_symlink, "canonical_dir": canonical_dir}
+                        latest, latest_error = _github_latest_commit_with_error(
+                            f"{owner}/{repo}", ref, subdir,
+                        )
+                        result = {
+                            "source": "git-remote", "repo": f"{owner}/{repo}",
+                            "ref": ref, "subdir": subdir, "url": clean_url,
+                            "is_symlink": is_symlink, "canonical_dir": canonical_dir,
+                        }
                         if is_symlink and link_target:
                             result["link_target"] = link_target
                         if latest:
-                            if local_commit and latest == local_commit:
+                            if not local_commit:
+                                result.update({"status": "baseline_unknown", "installed_commit": "", "latest_commit": latest, "ahead_by": None, "error": "本地 Git 提交未知，无法建立比较基线"})
+                            elif latest == local_commit:
                                 result.update({"status": "current", "installed_commit": local_commit, "latest_commit": latest, "ahead_by": 0})
                             else:
                                 result.update({"status": "outdated", "installed_commit": local_commit, "latest_commit": latest, "ahead_by": None})
                         else:
-                            result.update({"status": "unknown", "installed_commit": local_commit, "latest_commit": "", "error": "无法查询 GitHub API"})
+                            error = latest_error or "无法查询 GitHub 上游最新版本"
+                            result.update({
+                                "status": "unknown", "installed_commit": local_commit,
+                                "latest_commit": "",
+                                "error": error, "error_kind": _upstream_error_kind(error),
+                            })
                         return result
             except Exception:
                 pass
@@ -534,37 +587,67 @@ def _check_upstream_status_raw(skill_dir):
         vercel = read_vercel_skill_lock(skill_dir)
         if vercel:
             repo = vercel.get("source", "")
-            ref = vercel.get("ref", "main")
+            ref = vercel.get("ref") or "main"
             skill_path = vercel.get("skillPath", "")
             installed_hash = vercel.get("skillFolderHash", "")
             normalized_path = _normalize_skill_path_for_tree(skill_path)
-            latest_hash = _github_tree_sha_for_path(repo, normalized_path, ref)
-            result = {"source": "vercel-lock", "repo": repo, "is_symlink": is_symlink, "canonical_dir": canonical_dir}
+            latest_hash, latest_error = _github_tree_sha_for_path_with_error(
+                repo, normalized_path, ref,
+            )
+            result = {
+                "source": "vercel-lock", "repo": repo, "ref": ref,
+                "subdir": normalized_path, "is_symlink": is_symlink,
+                "canonical_dir": canonical_dir,
+            }
             if is_symlink and link_target:
                 result["link_target"] = link_target
             if latest_hash:
-                if latest_hash == installed_hash:
+                if not installed_hash:
+                    result.update({"status": "baseline_unknown", "installed_commit": "", "latest_commit": latest_hash, "ahead_by": None, "error": "安装锁未保存本地版本，无法建立比较基线"})
+                elif latest_hash == installed_hash:
                     result.update({"status": "current", "installed_commit": installed_hash, "latest_commit": latest_hash, "ahead_by": 0})
                 else:
                     result.update({"status": "outdated", "installed_commit": installed_hash, "latest_commit": latest_hash, "ahead_by": None})
             else:
-                result.update({"status": "unknown", "installed_commit": installed_hash, "latest_commit": "", "error": "无法查询 GitHub API"})
+                error = latest_error or "无法查询 GitHub 上游目录版本"
+                result.update({
+                    "status": "unknown", "installed_commit": installed_hash,
+                    "latest_commit": "",
+                    "error": error, "error_kind": _upstream_error_kind(error),
+                })
             return result
 
         return {"status": "unknown", "error": "没有来源记录", "source": "unknown", "is_symlink": is_symlink, "canonical_dir": canonical_dir}
 
     repo = meta.get("SKILL_SOURCE_REPO", "")
-    ref = meta.get("SKILL_SOURCE_REF", "main")
+    ref = meta.get("SKILL_SOURCE_REF") or "main"
     subdir = meta.get("SKILL_SOURCE_SUBDIR", "")
     installed_commit = meta.get("SKILL_SOURCE_INSTALLED_COMMIT", "")
     url = meta.get("SKILL_SOURCE_URL", "")
 
-    result = {"source": "steal-meta", "repo": repo, "is_symlink": is_symlink, "canonical_dir": canonical_dir}
+    result = {
+        "source": "steal-meta", "repo": repo, "ref": ref,
+        "subdir": subdir, "url": url, "is_symlink": is_symlink,
+        "canonical_dir": canonical_dir,
+    }
     if is_symlink and link_target:
         result["link_target"] = link_target
 
     if not repo:
         result.update({"status": "unknown", "error": "来源记录不完整"})
+        return result
+
+    # 只有来源地址、没有安装提交时，不能把“未知基线”当成“已确认过时”。
+    # 这类记录通常来自旧 skill 后补来源；需先做内容 hash 确认或覆盖安装，
+    # 建立 installed_commit 后才能进入 current/outdated 比较。
+    if not installed_commit:
+        result.update({
+            "status": "baseline_unknown",
+            "installed_commit": "",
+            "latest_commit": "",
+            "ahead_by": None,
+            "error": "已记录来源，但未保存本地安装基线",
+        })
         return result
 
     # latest_commit 取 ref HEAD(不传 subdir)。
@@ -573,9 +656,14 @@ def _check_upstream_status_raw(skill_dir):
     # "最近一次改动子路径的 commit"(可能早于 ref HEAD 且 SHA 不同),和 installed_commit
     # 维度错配,会永久误判 outdated(本地已是最新仍显示过时),并让 update 死循环
     # (update 拉 ref HEAD,latest 又永远停在子路径旧 commit)。
-    latest = _github_latest_commit(repo, ref)
+    latest, latest_error = _github_latest_commit_with_error(repo, ref)
     if not latest:
-        result.update({"status": "unknown", "installed_commit": installed_commit, "latest_commit": "", "error": "GitHub API 查询失败"})
+        error = latest_error or "无法查询 GitHub 上游最新版本"
+        result.update({
+            "status": "unknown", "installed_commit": installed_commit,
+            "latest_commit": "",
+            "error": error, "error_kind": _upstream_error_kind(error),
+        })
         return result
 
     if installed_commit and latest == installed_commit:
@@ -656,7 +744,7 @@ def detect_source_local(skill_dir):
             return {
                 "source": "vercel-lock",
                 "repo": repo,
-                "ref": vercel.get("ref", "main"),
+                "ref": vercel.get("ref") or "main",
                 "subdir": vercel.get("skillPath", ""),
             }
 
@@ -763,6 +851,7 @@ def _build_owner_aggregations(skill_entries):
 
 # ── GitHub API helpers with rate-limit protection ──
 _github_cache = {}  # (url,) -> (timestamp, result)
+_github_request_errors = {}  # url -> last user-facing failure reason
 _github_cache_ttl = 300  # 5 minutes
 _github_rate_limit_reset = 0  # timestamp when rate limit resets; 0 means not limited
 
@@ -889,10 +978,12 @@ def _github_api_get(url):
     now = time.time()
     cached = _github_cache.get(url)
     if cached and (now - cached[0]) < _github_cache_ttl:
+        _github_request_errors.pop(url, None)
         return cached[1], False
 
     # If we are inside a known rate-limit window, skip immediately
     if _github_rate_limited_now():
+        _github_request_errors[url] = "GitHub API 正在限流，请等待额度重置后重试"
         return None, True
 
     try:
@@ -912,6 +1003,7 @@ def _github_api_get(url):
                     _github_rate_limit_reset = int(now + 3600)
             data = json.loads(raw)
             _github_cache[url] = (now, data)
+            _github_request_errors.pop(url, None)
             return data, False
     except urllib.error.HTTPError as e:
         limited = e.code == 403 or e.code == 429
@@ -921,25 +1013,56 @@ def _github_api_get(url):
                 _github_rate_limit_reset = int(reset_ts) if reset_ts else int(now + 3600)
             except Exception:
                 _github_rate_limit_reset = int(now + 3600)
+        if e.code == 401:
+            reason = "GitHub Token 无效或已过期"
+        elif e.code == 404:
+            reason = (
+                "GitHub 返回 404：当前 Token 无权访问该私有仓库，或仓库不存在"
+                if GITHUB_TOKEN else
+                "GitHub 返回 404：仓库不存在；私有仓库需要配置可访问它的 Token"
+            )
+        elif limited:
+            reason = "GitHub API 限流，或当前 Token 权限不足"
+        else:
+            reason = f"GitHub API 返回 HTTP {e.code}"
+        _github_request_errors[url] = reason
         return None, limited
-    except Exception:
+    except urllib.error.URLError as e:
+        detail = str(getattr(e, "reason", "") or e)
+        _github_request_errors[url] = f"GitHub 网络连接失败：{detail[:120]}"
+        return None, False
+    except (TimeoutError, subprocess.TimeoutExpired):
+        _github_request_errors[url] = "GitHub 请求超时"
+        return None, False
+    except Exception as e:
+        _github_request_errors[url] = f"GitHub 请求失败：{str(e)[:120]}"
         return None, False
 
 
-def _github_latest_commit(repo, ref="main", subdir=""):
-    """Query GitHub API for the latest commit sha of a repo (or a sub-path).
-    Cached + rate-limit protected via _github_api_get. Returns sha string or ''.
-    """
+def _github_latest_commit_with_error(repo, ref="main", subdir=""):
+    """Return ``(sha, error)`` so the UI can distinguish access/network failures."""
+    ref = ref or "main"
     if subdir:
         url = f"https://api.github.com/repos/{repo}/commits?path={urllib.parse.quote(subdir)}&sha={urllib.parse.quote(ref)}&per_page=1"
     else:
         url = f"https://api.github.com/repos/{repo}/commits/{urllib.parse.quote(ref)}"
     data, limited = _github_api_get(url)
     if limited or data is None:
-        return ""
+        return "", _github_request_errors.get(url, "无法查询 GitHub API")
     if isinstance(data, list):
-        return data[0].get("sha", "") if data else ""
-    return data.get("sha", "")
+        sha = data[0].get("sha", "") if data else ""
+    else:
+        sha = data.get("sha", "")
+    if not sha:
+        return "", "GitHub 响应中没有找到上游 commit"
+    return sha, ""
+
+
+def _github_latest_commit(repo, ref="main", subdir=""):
+    """Query GitHub API for the latest commit sha of a repo (or a sub-path).
+    Cached + rate-limit protected via _github_api_get. Returns sha string or ''.
+    """
+    return _github_latest_commit_with_error(repo, ref, subdir)[0]
 
 
 def _github_compare_ahead_by(repo, base, head):
@@ -951,22 +1074,24 @@ def _github_compare_ahead_by(repo, base, head):
     return data.get("ahead_by")
 
 
-def _github_tree_sha_for_path(repo, path, ref="main"):
+def _github_tree_sha_for_path_with_error(repo, path, ref="main"):
     """Fetch the Git tree SHA for a directory path inside a repo.
 
-    Returns the tree SHA of the folder at `path`, or the root tree SHA if
-    `path` is empty. Used to compare against Vercel skills lock hashes.
+    Returns ``(tree_sha, error)``. The explicit error is required because a
+    Vercel lock can fail for three very different reasons: inaccessible repo,
+    invalid ref, or a skill path that no longer exists upstream.
     """
+    ref = ref or "main"
     commit_url = f"https://api.github.com/repos/{repo}/commits/{urllib.parse.quote(ref)}"
     data, limited = _github_api_get(commit_url)
     if limited or data is None:
-        return ""
+        return "", _github_request_errors.get(commit_url, "无法读取上游分支")
     tree_sha = data.get("commit", {}).get("tree", {}).get("sha", "")
     if not tree_sha:
-        return ""
+        return "", "GitHub 响应中没有找到仓库目录树"
 
     if not path:
-        return tree_sha
+        return tree_sha, ""
 
     parts = path.strip("/").split("/")
     current_sha = tree_sha
@@ -974,51 +1099,63 @@ def _github_tree_sha_for_path(repo, path, ref="main"):
         url = f"https://api.github.com/repos/{repo}/git/trees/{current_sha}"
         data, limited = _github_api_get(url)
         if limited or data is None:
-            return ""
+            return "", _github_request_errors.get(url, "无法读取上游目录树")
         found = None
         for item in data.get("tree", []):
             if item.get("path") == part and item.get("type") == "tree":
                 found = item
                 break
         if not found:
-            return ""
+            return "", f"上游路径不存在（可能已删除或改名）：{path}"
         current_sha = found.get("sha", "")
-    return current_sha
+    return current_sha, ""
+
+
+def _github_tree_sha_for_path(repo, path, ref="main"):
+    """Backward-compatible SHA-only wrapper."""
+    return _github_tree_sha_for_path_with_error(repo, path, ref)[0]
 
 
 # ── Update skill from upstream ──
-def update_skill(skill_name, target_path):
-    """Update a skill by re-installing from its tracked upstream source.
-    Resolves symlinks to the canonical copy and understands Vercel skills lock.
-    Returns: {"ok": bool, "name": str, "output": str, "error": str}
+def _resolve_update_spec(skill_name, target_path):
+    """Resolve one local skill into a normalized GitHub update specification.
 
-    target_path 语义:skills 父目录(后端拼 `Path(target_path)/skill_name` 得 skill 目录)。
-    容错:若 caller 误传 skill 完整路径(末段 == skill_name 且目录含 SKILL.md),
-    自动取 parent,避免拼成 `<skill_dir>/<skill_name>` 读不到 .skill-source.env
-    而误报「没有找到上游来源记录」(issues 视图点「更新」曾传 canonical_dir 触发此 bug)。
+    ``target_path`` accepts either the parent skills directory or the complete
+    skill directory because upstream cards carry ``canonical_dir``. Symlinks
+    are resolved before grouping so mirrored Agent entries cannot trigger a
+    second update of the same physical directory.
     """
     target = Path(target_path).expanduser()
-    # 容错:caller 传了 skill 完整路径而非 skills 父目录
     if target.name == skill_name and (target / "SKILL.md").exists():
         target = target.parent
-    target_path = str(target)
     skill_dir = target / skill_name
-
-    # If the entry is a symlink, update the canonical copy it points to.
     if skill_dir.is_symlink():
         try:
             resolved = skill_dir.resolve()
             if resolved.exists() and (resolved / "SKILL.md").exists():
                 skill_dir = resolved
-                target_path = str(resolved.parent)
         except Exception:
             pass
+    if not skill_dir.exists() or not (skill_dir / "SKILL.md").exists():
+        return {"ok": False, "name": skill_name, "target": str(skill_dir),
+                "error": "本地 skill 不存在或缺少 SKILL.md"}
 
     meta = read_source_metadata(skill_dir)
     if meta:
-        url = meta.get("SKILL_SOURCE_URL", "")
-        if url:
-            return install_skill(url, target_path, preferred_name=skill_name)
+        repo = meta.get("SKILL_SOURCE_REPO", "")
+        ref = meta.get("SKILL_SOURCE_REF") or "main"
+        subdir = meta.get("SKILL_SOURCE_SUBDIR", "")
+        if repo and "/" in repo:
+            owner, repo_name = repo.split("/", 1)
+            url = f"https://github.com/{owner}/{repo_name}"
+            if subdir:
+                url += f"/tree/{ref}/{subdir}"
+            return {
+                "ok": True, "name": skill_name, "skill_dir": str(skill_dir),
+                "target": str(skill_dir.parent), "repo": repo, "owner": owner,
+                "repo_name": repo_name, "ref": ref, "subdir": subdir,
+                "url": url, "source": "steal-meta",
+            }
 
     # Fallback 1: try .git remote
     git_dir = skill_dir / ".git"
@@ -1032,7 +1169,14 @@ def update_skill(skill_name, target_path):
                 url = r.stdout.strip()
                 parsed = parse_github_url(url)
                 if parsed:
-                    return install_skill(url, target_path, preferred_name=skill_name)
+                    owner, repo_name, ref, subdir, _ = parsed
+                    return {
+                        "ok": True, "name": skill_name, "skill_dir": str(skill_dir),
+                        "target": str(skill_dir.parent),
+                        "repo": f"{owner}/{repo_name}", "owner": owner,
+                        "repo_name": repo_name, "ref": ref or "main",
+                        "subdir": subdir, "url": url, "source": "git-remote",
+                    }
         except Exception:
             pass
 
@@ -1045,9 +1189,172 @@ def update_skill(skill_name, target_path):
                 url = f"https://github.com/{source}"
             else:
                 url = source
-            return install_skill(url, target_path, preferred_name=skill_name)
+            parsed = parse_github_url(url)
+            if parsed:
+                owner, repo_name, parsed_ref, _parsed_subdir, _ = parsed
+                ref = vercel.get("ref") or parsed_ref or "main"
+                subdir = _normalize_skill_path_for_tree(vercel.get("skillPath", ""))
+                return {
+                    "ok": True, "name": skill_name, "skill_dir": str(skill_dir),
+                    "target": str(skill_dir.parent),
+                    "repo": f"{owner}/{repo_name}", "owner": owner,
+                    "repo_name": repo_name, "ref": ref, "subdir": subdir,
+                    "url": f"https://github.com/{owner}/{repo_name}",
+                    "source": "vercel-lock",
+                }
 
-    return {"ok": False, "error": "没有找到上游来源记录，无法更新"}
+    return {"ok": False, "name": skill_name, "target": str(skill_dir),
+            "error": "没有找到上游来源记录，无法更新"}
+
+
+def update_skill(skill_name, target_path):
+    """Update one skill by re-installing from its tracked upstream source."""
+    spec = _resolve_update_spec(skill_name, target_path)
+    if not spec.get("ok"):
+        return spec
+    return install_skill(spec["url"], spec["target"], preferred_name=skill_name)
+
+
+def _friendly_clone_error(raw):
+    """Condense git's transport noise into a stable user-facing reason."""
+    text = (raw or "").strip()
+    low = text.lower()
+    if "could not resolve host" in low:
+        return "GitHub 下载失败：无法解析 github.com（DNS/网络异常）"
+    if "ssl_error_syscall" in low or "ssl connect" in low:
+        return "GitHub 下载失败：SSL 连接中断"
+    if "authentication failed" in low or "could not read username" in low:
+        return "GitHub 下载失败：当前 Git 凭据无权访问该仓库"
+    if "repository not found" in low:
+        return "GitHub 下载失败：仓库不存在，或当前 Git 凭据无权访问私有仓库"
+    return f"git clone 失败：{text[-240:] or '未知错误'}"
+
+
+def _clone_repo_for_batch(owner, repo_name, ref, clone_dir, attempts=2):
+    """Clone one repo/ref with one retry; callers reuse it for every skill."""
+    last_error = ""
+    for attempt in range(attempts):
+        shutil.rmtree(clone_dir, ignore_errors=True)
+        cmd = [
+            "git", "clone", "--depth", "1", "--branch", ref or "main",
+            f"https://github.com/{owner}/{repo_name}.git", str(clone_dir),
+        ]
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+            if res.returncode == 0:
+                return ""
+            last_error = _friendly_clone_error(res.stderr or res.stdout)
+        except subprocess.TimeoutExpired:
+            last_error = "GitHub 下载超时（120 秒）"
+        except Exception as e:
+            last_error = f"GitHub 下载失败：{str(e)[:160]}"
+        if attempt + 1 < attempts:
+            time.sleep(1)
+    return f"{last_error}；已自动重试 {max(0, attempts - 1)} 次"
+
+
+def _find_cloned_skill_dir(clone_dir, spec):
+    """Locate a tracked skill inside an already-cloned collection repo."""
+    subdir = (spec.get("subdir") or "").strip("/")
+    if subdir:
+        selected = clone_dir / subdir
+        if (selected / "SKILL.md").exists():
+            return selected
+    candidates = [p.parent for p in sorted(clone_dir.rglob("SKILL.md"))]
+    exact = [p for p in candidates if p.name == spec["name"]]
+    if exact:
+        return exact[0]
+    if len(candidates) == 1:
+        return candidates[0]
+    return None
+
+
+def update_skills_batch(items):
+    """Update multiple skills while cloning each ``repo@ref`` only once.
+
+    ``items`` contains ``{"name", "target"}`` rows. Each skill still gets its
+    own pre-update snapshot and source metadata through ``_install_one``. A
+    failed repository clone marks only that repository's rows as failed; other
+    groups continue. The clone is retried once for transient GitHub failures.
+    """
+    if not isinstance(items, list) or not items:
+        return {"ok": False, "total": 0, "ok_count": 0, "failed_count": 0,
+                "results": [], "error": "没有可更新的 skill"}
+    git_check = subprocess.run(["git", "--version"], capture_output=True, text=True)
+    if git_check.returncode != 0:
+        return {"ok": False, "total": len(items), "ok_count": 0,
+                "failed_count": len(items), "results": [],
+                "error": "当前环境缺少 git，无法从 GitHub 更新"}
+
+    indexed_specs = []
+    results = []
+    for index, item in enumerate(items):
+        name = str((item or {}).get("name", "")).strip()
+        target = str((item or {}).get("target", "")).strip()
+        spec = _resolve_update_spec(name, target)
+        spec["index"] = index
+        if spec.get("ok"):
+            indexed_specs.append(spec)
+        else:
+            results.append({
+                "index": index, "name": name, "target": target, "ok": False,
+                "error": spec.get("error", "无法解析上游来源"),
+            })
+
+    groups = {}
+    for spec in indexed_specs:
+        key = (spec["repo"].lower(), spec.get("ref") or "main")
+        groups.setdefault(key, []).append(spec)
+
+    tmp_root = Path(tempfile.mkdtemp(prefix="skill_batch_update_"))
+    try:
+        for group_index, specs in enumerate(groups.values()):
+            first = specs[0]
+            clone_dir = tmp_root / f"repo_{group_index}"
+            clone_error = _clone_repo_for_batch(
+                first["owner"], first["repo_name"], first.get("ref") or "main",
+                clone_dir,
+            )
+            if clone_error:
+                for spec in specs:
+                    results.append({
+                        "index": spec["index"], "name": spec["name"],
+                        "target": spec["skill_dir"], "repo": spec["repo"],
+                        "ok": False, "error": clone_error,
+                    })
+                continue
+
+            for spec in specs:
+                selected = _find_cloned_skill_dir(clone_dir, spec)
+                if selected is None:
+                    results.append({
+                        "index": spec["index"], "name": spec["name"],
+                        "target": spec["skill_dir"], "repo": spec["repo"],
+                        "ok": False,
+                        "error": f"仓库中没有找到 skill 路径：{spec.get('subdir') or spec['name']}",
+                    })
+                    continue
+                installed = _install_one(
+                    selected, clone_dir, Path(spec["target"]), first["owner"],
+                    first["repo_name"], first.get("ref") or "main",
+                    f"https://github.com/{first['owner']}/{first['repo_name']}",
+                    preferred_name=spec["name"],
+                )
+                installed.update({
+                    "index": spec["index"], "target": spec["skill_dir"],
+                    "repo": spec["repo"],
+                })
+                results.append(installed)
+    finally:
+        shutil.rmtree(tmp_root, ignore_errors=True)
+
+    results.sort(key=lambda row: row.get("index", 0))
+    ok_count = sum(1 for row in results if row.get("ok"))
+    return {
+        "ok": ok_count == len(items), "total": len(items),
+        "ok_count": ok_count, "failed_count": len(items) - ok_count,
+        "repository_count": len(groups), "results": results,
+    }
 
 
 # ── npx skills CLI wrapper ──

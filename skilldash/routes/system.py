@@ -161,6 +161,7 @@ class SystemRoutes:
                 {"method": "GET", "path": "/api/skill/{name}/upstream", "desc": "Check upstream status for a skill"},
                 {"method": "POST", "path": "/api/target", "desc": "Switch target directory"},
                 {"method": "POST", "path": "/api/scan-run", "desc": "Targeted scan: selected directories + analysis types"},
+                {"method": "POST", "path": "/api/upstream/batch-update", "desc": "Batch update, cloning each repo/ref once"},
                 {"method": "GET", "path": "/api/scan-result", "desc": "Get cached scan result"},
                 {"method": "POST", "path": "/api/steal", "desc": "Install skill from GitHub URL"},
                 {"method": "DELETE", "path": "/api/skill/{name}", "desc": "Delete a skill"},

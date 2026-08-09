@@ -112,6 +112,7 @@ class DashboardHandler(SkillRoutes, SourceRoutes, CleanupRoutes, ScanRoutes, Sys
         ("POST", "/api/target"):                ("_set_target", None),
         ("POST", "/api/scan-run"):              ("_run_scan", None),
         ("POST", "/api/upstream-cache/clear"):  ("_clear_upstream_cache", None),
+        ("POST", "/api/upstream/batch-update"): ("_update_upstream_batch", None),
         ("POST", "/api/cleanup-execute"):       ("_cleanup_execute", None),
         ("POST", "/api/steal"):                 ("_steal_skill", None),
         ("POST", "/api/steal-npx"):             ("_steal_npx", None),

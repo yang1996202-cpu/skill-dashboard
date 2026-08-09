@@ -354,6 +354,7 @@ def search_repos_by_name(skill_name, per_query=10):
                 "description": it.get("description") or "",
                 "stars": it.get("stargazers_count", 0),
                 "url": it.get("html_url") or "",
+                "ref": it.get("default_branch") or "main",
                 "is_own": bool(login) and repo.startswith(login + "/"),
             })
         if candidates and is_own_scope:

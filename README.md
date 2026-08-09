@@ -56,7 +56,7 @@
 | ⬇️ **导出/导入** | 单 skill / 批量 / 全部导出为 zip；支持拖拽 zip 导入安装 |
 | 📚 **能力来源地图** | 扫描多宿主来源库，按 Agent 或作者仓库分组，穿透浏览 |
 | 🏷️ **自动分类** | JS 关键词引擎，14 个分类 + frontmatter `category` 覆盖 |
-| 🔗 **上游检测** | GitHub API 对比 installed vs latest commit，24h 智能缓存 |
+| 🔗 **上游检测** | GitHub API 对比 installed vs latest commit，区分过时/基线未知/权限或网络失败/上游路径失效/已最新；同仓库一键更新只下载一次并自动重试，失败原因可展开 |
 | 🧭 **健康检测** | 同名/同内容副本、断链扫描，按 Agent 折叠，可勾选移垃圾站 |
 | 🧹 **清理计划** | dry-run 目录治理方案，推荐候选一键移入垃圾站（可恢复） |
 | 🔄 **切换目标库** | 支持 20+ Agent（Claude Code / Codex / Cursor / Hermes / WorkBuddy / CodeBuddy …） |
@@ -171,7 +171,7 @@ python3 serve.py
 
 Token 生成路径：GitHub → Settings → Developer settings → Personal access tokens → Tokens (classic)。读取公开仓库不需要勾选任何 scope。
 
-如果某个 skill 既没有 `.git`、也没有 `.skill-source.env`、也没有 Vercel lock，则检测不到上游。这不是 bug，是本地没有来源记录。
+如果某个用户根 skill 既没有 `.git`、也没有 `.skill-source.env`、也没有 Vercel lock，则进入「可补来源」。项目集、应用资源和临时目录通常由外层目录统一管理，不再逐项计入这个人工待办。
 
 ---
 

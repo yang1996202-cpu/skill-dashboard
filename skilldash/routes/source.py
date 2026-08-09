@@ -937,7 +937,7 @@ class SourceRoutes:
         + hash 比对本地。来源恢复确认用(不安装),复用解析层不重复造(2026-06-28)。
 
         POST body: {url: 仓库 URL, skill_dir?: 本地 skill 目录(给则 hash 比对)}
-        返回 {ok, repo, skills:[{name, subdir, hash, match}], local_hash}
+        返回 {ok, repo, ref, commit, skills:[{name, subdir, hash, match}], local_hash}
         """
         body = self._read_json() or {}
         url = (body.get("url") or "").strip()
@@ -955,7 +955,8 @@ class SourceRoutes:
         from skilldash.source_ops import list_repo_skills
         self._json_response(list_repo_skills(url, local))
 
-    def _patch_scan_cache_attach(self, skill_path, repo):
+    def _patch_scan_cache_attach(self, skill_path, repo, installed_commit="",
+                                 ref="main", subdir="", url=""):
         """attach 成功后同步刷新 scan-result.json 缓存,使刷新页面后状态正确。
 
         根因:source_status(待补来源)/upstream_sources 是 _run_scan 落盘的缓存
@@ -966,7 +967,8 @@ class SourceRoutes:
         本方法 patch 缓存,让磁盘真相跟上:
           1. source_status 里该 skill 的 source 改 'steal-meta' + repo 填上
              (→ source!=='unknown',不再进 recoverDirs)
-          2. upstream_sources 追加一条(→ 上游 tab 显示,status unknown 待比对)
+          2. upstream_sources 同步为 current(内容已确认一致并写入 commit)或
+             baseline_unknown(只登记了来源,尚未建立安装基线)
         scan-result.json 不存在(从未扫描)则跳过,不报错——下次扫描会自然产出正确状态。
         """
         try:
@@ -984,17 +986,45 @@ class SourceRoutes:
                         s["source"] = "steal-meta"
                         s["repo"] = repo
                         changed = True
-            # 2. upstream_sources: 同 name+dir 已有就不重复加
+            # 2. upstream_sources: 更新同一真实 skill 的所有副本；没有则追加。
             ups = data.get("upstream_sources", [])
-            if not any(u.get("name") == name and u.get("dir") == parent for u in ups):
+            status = "current" if installed_commit else "baseline_unknown"
+            error = "" if installed_commit else "已记录来源，但未保存本地安装基线"
+            matched = False
+            for u in ups:
+                canonical = ""
+                if u.get("canonical_dir"):
+                    try:
+                        canonical = str(Path(u["canonical_dir"]).expanduser().resolve())
+                    except Exception:
+                        canonical = ""
+                if u.get("name") == name and (u.get("dir") == parent or canonical == str(skill_path)):
+                    u.update({
+                        "repo": repo,
+                        "status": status,
+                        "installed_commit": installed_commit,
+                        "latest_commit": installed_commit,
+                        "error": error,
+                        "source": "steal-meta",
+                        "ref": ref,
+                        "subdir": subdir,
+                        "url": url,
+                    })
+                    matched = True
+                    changed = True
+            if not matched:
                 ups.append({
                     "name": name,
                     "repo": repo,
-                    "status": "unknown",
-                    "installed_commit": "",
-                    "latest_commit": "",
+                    "status": status,
+                    "installed_commit": installed_commit,
+                    "latest_commit": installed_commit,
+                    "error": error,
                     "dir": parent,
                     "source": "steal-meta",
+                    "ref": ref,
+                    "subdir": subdir,
+                    "url": url,
                     "is_symlink": False,
                     "link_target": "",
                     "canonical_dir": str(skill_path),
@@ -1098,9 +1128,10 @@ class SourceRoutes:
           - url:       str  来源 URL(可选,默认拼 github.com/{repo})
 
         安全校验:skill_dir 必须 is_relative_to(home)(照抄 _code_search)。
-        只写一个 .skill-source.env,不动 skill 本体。commit 留空,后续 upstream
-        检测会补。写完清掉该 skill 的 upstream 短路缓存(_upstream_hash_cache),
-        否则 SKILL.md 内容没变会复用旧的 unknown 结果。
+        默认只写一个 .skill-source.env,不动 skill 本体。若调用方已经通过
+        /api/probe-source 确认本地 SKILL.md 与仓库内容一致，可同时传入
+        installed_commit 建立比较基线；否则明确落为 baseline_unknown，不能
+        误判成 outdated。写完清掉该 skill 的 upstream 短路缓存。
         """
         length = int(self.headers.get('Content-Length', 0))
         body = self.rfile.read(length).decode('utf-8') if length else '{}'
@@ -1134,19 +1165,32 @@ class SourceRoutes:
         subdir = str(data.get("subdir") or "").strip()
         ref = str(data.get("ref") or "main").strip()
         url = str(data.get("url") or f"https://github.com/{repo}").strip()
+        installed_commit = str(data.get("installed_commit") or "").strip().lower()
+        if installed_commit and not re.match(r"^[0-9a-f]{40,64}$", installed_commit):
+            self._json_response({"error": "invalid installed_commit"}, status=400)
+            return
 
-        from skilldash.source_ops import write_source_metadata, _upstream_hash_cache
-        from skilldash.content_hash import _hash_key
+        from skilldash.source_ops import write_source_metadata, invalidate_upstream_hash_cache
         try:
-            write_source_metadata(resolved, repo, ref, subdir, url, "")
+            write_source_metadata(resolved, repo, ref, subdir, url, installed_commit)
             # 清该 skill 的 upstream 短路缓存,下次检测读到新 meta(source=steal-meta)
-            _upstream_hash_cache.pop(_hash_key(resolved), None)
+            invalidate_upstream_hash_cache(resolved)
             # 同步刷新扫描缓存,否则刷新页面读旧缓存 skill 又回「待补来源」、上游看不到
-            self._patch_scan_cache_attach(resolved, repo)
+            self._patch_scan_cache_attach(
+                resolved, repo, installed_commit=installed_commit,
+                ref=ref, subdir=subdir, url=url,
+            )
             # 失效按作者聚合缓存:补来源后切 by-author 视图立即看到该 skill
             self._invalidate_source_aggregations_cache()
-            self._log_history("attach_source", paths=[str(resolved)], count=1, source="attach_source", status="ok", detail={"name": resolved.name, "repo": repo})
+            self._log_history(
+                "attach_source", paths=[str(resolved)], count=1,
+                source="attach_source", status="ok",
+                detail={"name": resolved.name, "repo": repo,
+                        "baseline_established": bool(installed_commit)},
+            )
             self._json_response({"ok": True, "source": "steal-meta",
-                                 "repo": repo, "subdir": subdir, "ref": ref, "url": url})
+                                 "repo": repo, "subdir": subdir, "ref": ref,
+                                 "url": url, "status": "current" if installed_commit else "baseline_unknown",
+                                 "installed_commit": installed_commit})
         except Exception as e:
             self._json_response({"error": str(e)}, status=500)

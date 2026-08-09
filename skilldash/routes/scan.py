@@ -36,6 +36,29 @@ from skilldash.source_ops import (
 from skilldash.understanding import compact_understanding, understand_skill
 
 
+def _source_recovery_actionability(detail):
+    """Return whether a no-source skill should enter the actionable queue.
+
+    Project collections, app resources, caches and link farms can legitimately
+    lack per-skill provenance because their enclosing repo/app owns the source.
+    The recovery queue is therefore limited to editable Agent user roots. We
+    still return every local source row for detail views; this flag only controls
+    whether an unknown row asks the user to take action.
+    """
+    if detail.get("is_symlink_farm"):
+        return False, "symlink-farm"
+    if detail.get("package_role") == "buddy-user-root":
+        return False, "host-managed"
+    if detail.get("layer") == "app-embedded":
+        return False, "host-managed"
+    if detail.get("runtime_state") == "user-root":
+        return True, "agent-user-root"
+    if (detail.get("policy") == "manage"
+            and detail.get("layer") in ("active-root", "user-installed", "agent-installed")):
+        return True, "agent-user-root"
+    return False, "directory-managed"
+
+
 class ScanRoutes:
 
     def _clear_upstream_cache(self):
@@ -253,7 +276,7 @@ class ScanRoutes:
             "scanned_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
             "scanned_dirs": len(valid_dirs),
             "scope": requested_scope,
-            "scan_schema_version": 4,
+            "scan_schema_version": 5,
             "checks": checks,
             "github_token_configured": bool(GITHUB_TOKEN),
             "scanned_policy_counts": dict(Counter(
@@ -299,13 +322,19 @@ class ScanRoutes:
         # 勾选的目录)——与同名/上游/变更 tab 同源一致:用户选"当前目录"就只看当前目录
         # 的缺来源 skill,选"全部"才全量。只收 category=user/project(用户自管根 + 项目级),
         # 排除货架/缓存/vendor/builtin(本就没单个来源留痕,也不该让用户补)。
+        source_dir_details = {
+            tdir: _classify_skill_dir_detail(tdir) for tdir in dir_skill_map
+        }
         user_project_dirs = {
-            tdir for tdir in dir_skill_map
-            if _classify_skill_dir_detail(tdir).get("category") in ("user", "project")
+            tdir for tdir, detail in source_dir_details.items()
+            if detail.get("category") in ("user", "project")
         }
         for tdir, names in dir_skill_map.items():
             if tdir not in user_project_dirs:
                 continue
+            recovery_actionable, recovery_scope = _source_recovery_actionability(
+                source_dir_details[tdir],
+            )
             for name in names:
                 try:
                     info = detect_source_local(tdir / name)
@@ -316,6 +345,8 @@ class ScanRoutes:
                     "dir": str(tdir),
                     "source": info.get("source", "unknown"),
                     "repo": info.get("repo", ""),
+                    "recovery_actionable": recovery_actionable,
+                    "recovery_scope": recovery_scope,
                 })
 
         # Content changes（本地读文件，快，保持串行）
@@ -350,15 +381,20 @@ class ScanRoutes:
                 # 允许有 repo 的 unknown 也进入：本地检测到 .git remote / lock 来源，
                 # 但 GitHub API 限流或未配 token 时无法判定版本（status=unknown）。
                 # 仍展示来源，让未配 token 的用户看到"哪些 skill 可追踪"。
-                if status.get("repo") and status.get("status") in ("current", "outdated", "unknown"):
+                if status.get("repo") and status.get("status") in ("current", "outdated", "baseline_unknown", "unknown"):
                     result["upstream_sources"].append({
                         "name": name,
                         "repo": status.get("repo", ""),
                         "status": status["status"],
                         "installed_commit": status.get("installed_commit", ""),
                         "latest_commit": status.get("latest_commit", ""),
+                        "error": status.get("error", ""),
+                        "error_kind": status.get("error_kind", ""),
                         "dir": str(tdir),
                         "source": status.get("source", "unknown"),
+                        "ref": status.get("ref", "main"),
+                        "subdir": status.get("subdir", ""),
+                        "url": status.get("url", ""),
                         "is_symlink": status.get("is_symlink", False),
                         "link_target": status.get("link_target", ""),
                         "canonical_dir": status.get("canonical_dir", str(tdir)),

@@ -8,9 +8,10 @@
 |---|---|---|
 | `/api/fast-scan` | GET | 列出当前目标库的 skills |
 | `/api/targets` | GET | 列出所有发现的 skill 目录（按 Agent 分组）；后端 3 分钟缓存，前端 `fetchTargets()` 另有 3 分钟内存缓存 |
-| `/api/scan-run` | POST | 二哥扫描：用户选目录 + 分析类型，返回分析结果；默认 checks 不含 upstream（upstream 烧 GitHub API，用户主动勾才查）；返回 `upstream_api_estimate`（将查 upstream 的 skill 总数，仅当 `checks` 含 upstream 时非零）和 `github_rate_limit`（限流轮廓）；`source_status`（每技能来源 `{name, dir, source, repo}`，跟随选定范围，只收 `category=user/project`，喂「待补来源」tab，0 API）|
+| `/api/scan-run` | POST | 二哥扫描：用户选目录 + 分析类型，返回分析结果；默认 checks 不含 upstream（upstream 烧 GitHub API，用户主动勾才查）；返回 `upstream_api_estimate` 和 `github_rate_limit`；`source_status` 为每个 user/project skill 返回 `{name,dir,source,repo,recovery_actionable,recovery_scope}`，仅用户技能根内的 unknown 行进入「可补来源」，项目集等仍保留来源数据但不计入待办 |
 | `/api/scan-result` | GET | 读取缓存的扫描结果 |
 | `/api/upstream-cache/clear` | POST | 清空 upstream hash 缓存（内存 + 盘 `.data/state/upstream-hash-cache.json`），强制下次「开始上游检测」走真实 GitHub API（不受 24h 短路）；前端「上游检测」页「🗑 清缓存」按钮 |
+| `/api/upstream/batch-update` | POST | 一键更新后端：body `{items:[{name,target}]}`；仅接受 Dashboard 管理的用户根/项目集，宿主内置、插件、app 自管根只读；按 `repo@ref` 分组，每仓库 clone 一次并自动重试一次，各 skill 独立快照、独立结果并同步扫描缓存 |
 | `/api/global-stats` | GET | 当前可用来源的分类分布（active-only，排除市场/缓存/已安装未启用；5 分钟缓存） |
 | `/api/history` | GET | 操作历史（`?limit=N` 默认50最大500、`?hide=op1,op2` 过滤；前端默认 `limit=200&hide=switch_target` 隐藏切目录噪音） |
 | `/api/target` | POST | 切换当前目标库 |
@@ -23,13 +24,13 @@
 | `/api/steal-npx` | POST | 走 `npx -y skills add` 装（探测返回 candidates；装带 names 批量；package 白名单 + subprocess 列表参数防注入；装 mode 总是 `-g` 用户级，`-a` 映射当前 target agent）|
 | `/api/copy-skill` | POST | 复制 skill 到当前目标库 |
 | `/api/code-search` | POST | 按内容召回 GitHub 候选仓库 + 可选 hash 确认（body `{snippets?, query?, skill_dir?, confirm?}`；无 GITHUB_TOKEN 降级返回 error；多片段召回，/search/code 限 10 次/分）|
-| `/api/attach-source` | POST | 给 unknown skill 补来源写 `.skill-source.env`（body `{skill_dir, repo, subdir?, ref?, url?}`；复用 write_source_metadata，写完清 upstream 短路缓存 + patch scan-result.json）|
+| `/api/attach-source` | POST | 给 unknown skill 补来源写 `.skill-source.env`（body `{skill_dir, repo, subdir?, ref?, url?, installed_commit?}`）。`installed_commit` 只能在 probe 已确认本地内容一致时传入；有 commit 直接建立 `current` 基线，没有则明确标为 `baseline_unknown`，不再误判 `outdated`。写完清 upstream 短路缓存 + patch scan-result.json |
 | `/api/search-source` | POST | 来源恢复主路线：按 skill 名字搜 GitHub 仓库，优先 `user:<login>` 自己仓库（通用名也命中，如 stay-awake→stay-awake-skill）。body `{name}`；返回 `{candidates:[{repo,description,stars,url,is_own}], login}` |
-| `/api/probe-source` | POST | 借用 install_skill 解析层（`list_repo_skills`）：给仓库 URL → clone → 列 skills + hash 比对本地，确认来源（不安装，不依赖 search 索引，新仓库也行）。body `{url, skill_dir?}`；返回 `{ok, repo, skills:[{name,subdir,hash,match}], local_hash}` |
+| `/api/probe-source` | POST | 借用 install_skill 解析层（`list_repo_skills`）：给仓库 URL → clone → 列 skills + hash 比对本地，确认来源（不安装，不依赖 search 索引，新仓库也行）。body `{url, skill_dir?}`；返回 `{ok, repo, ref, commit, skills:[{name,subdir,hash,match}], local_hash}` |
 | `/api/skill/{name}` | DELETE | 删除 skill（`?target=<dir>` 指定目录、`?reason=broken\|same-name\|identical` 记删除原因喂治理统计；移入垃圾站可恢复） |
 | `/api/skill/{name}/content` | GET | 读取 SKILL.md 原始内容 |
 | `/api/skill/{name}/export` | GET | **导出单个 skill 为 zip**（整个目录结构，排除 `.snapshots`/`.trash`；返回 `application/zip`） |
-| `/api/skill/{name}/upstream` | GET | 检查上游版本状态 |
+| `/api/skill/{name}/upstream` | GET | 检查上游版本状态；失败时返回具体 `error`/`error_kind`（权限、网络、限流、上游路径失效或普通查询失败），失败结果不进入 24h 缓存 |
 | `/api/skill/{name}/rehash` | POST | 重新计算内容 hash |
 | `/api/skill/{name}/update` | PATCH | 从上游更新 skill |
 | `/api/skill/{name}/fix` | PATCH | 修复 skill 结构问题 |

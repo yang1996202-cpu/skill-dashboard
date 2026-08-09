@@ -410,16 +410,50 @@ function render(){
   updateDiagBadges();
 }
 
+// 上游扫描会为同一真实 skill 返回多个 Agent 目录副本。所有数字和操作都按
+// canonical_dir 去重；旧缓存里“空 installed_commit + outdated”在前端兜底
+// 解释为 baseline_unknown，避免升级代码后仍把历史脏数据纳入一键更新。
+function normalizedUpstreamStatus(row){
+  if(row?.repo&&!row?.installed_commit)return 'baseline_unknown';
+  return row?.status||'unknown';
+}
+
+function isDashboardManagedUpstreamRow(row){
+  const target=typeof _dirTarget==='function'?_dirTarget(row?.dir):null;
+  if(!target)return ['user','project'].includes(typeof _dirCategory==='function'?_dirCategory(row?.dir):'unknown');
+  if(target.package_role==='buddy-user-root'||target.layer==='app-embedded')return false;
+  const bucket=sourceCapabilityBucket(target);
+  return bucket==='active-user'||bucket==='project-local';
+}
+
+function collectUniqueUpstreamRows(rows){
+  const groups={};
+  const rank={outdated:4,baseline_unknown:3,unknown:2,current:1};
+  (rows||[]).filter(s=>s?.repo).forEach(s=>{
+    const fallback=`${(s.dir||'').replace(/\/$/,'')}/${s.name||''}`;
+    const key=s.canonical_dir||fallback;
+    const status=normalizedUpstreamStatus(s);
+    if(!groups[key])groups[key]={...s,status,canonical_dir:key,copies:[]};
+    else if((rank[status]||0)>(rank[groups[key].status]||0)){
+      const copies=groups[key].copies;
+      groups[key]={...s,status,canonical_dir:key,copies};
+    }
+    groups[key].copies.push({dir:s.dir,is_symlink:s.is_symlink,link_target:s.link_target});
+  });
+  return Object.values(groups);
+}
+
 function getTriageMetrics(){
   const sameName=(globalOverlap?.duplicates_same_name||[]).length;
   const upstreams=health?.upstream_sources||[];
-  const outdated=upstreams.filter(s=>s.status==='outdated').length;
+  const uniqueUpstreams=collectUniqueUpstreamRows(upstreams);
+  const outdated=uniqueUpstreams.filter(s=>s.status==='outdated'&&isDashboardManagedUpstreamRow(s)).length;
   const changes=health?.content_changes?.changed?.length||0;
   // actionable 不含 outdated:上游过时已拆到「上游检测」菜单 + badge-upstream,不重复计入 issues badge。
   const actionable=sameName+changes;
-  const observed=sameName+upstreams.length+changes;
+  const observed=sameName+uniqueUpstreams.length+changes;
   return {
-    sameName,upstreams,outdated,changes,
+    sameName,upstreams:uniqueUpstreams,outdated,changes,
     actionable,observed,
     scannedDirs:scanResult?.scanned_dirs||globalStats?.targets_scanned||targetGroups.length||0,
     durationMs:scanResult?.duration_ms||0,
@@ -437,7 +471,7 @@ function getCategoryActionCounts(){
     const cats=new Set((dup.locations||[]).map(l=>_dirCategory(l.dir)));
     cats.forEach(c=>{counts[c]=(counts[c]||0)+1});
   });
-  (health?.upstream_sources||[]).filter(s=>s.status==='outdated').forEach(s=>bump(s.dir));
+  collectUniqueUpstreamRows(health?.upstream_sources||[]).filter(s=>s.status==='outdated').forEach(s=>bump(s.dir));
   return counts;
 }
 
@@ -882,13 +916,19 @@ async function doImport(){
 function toggleGroup(el){el.classList.toggle('open');el.nextElementSibling.classList.toggle('open')}
 
 /* ── Upstream update helper (used by issues view) ── */
+async function requestUpstreamUpdate(name,dir){
+  const url=dir?`/api/skill/${encodeURIComponent(name)}/update?target=${encodeURIComponent(dir)}`:`/api/skill/${encodeURIComponent(name)}/update`;
+  const r=await fetch(url,{method:'PATCH'});
+  try{return await r.json()}
+  catch{return{ok:false,error:`更新接口返回异常 (${r.status})`}}
+}
+
 async function updateUpstream(name,ev,dir){
   const btn=ev.target;btn.disabled=true;
   const source=btn.dataset.source||'';
   btn.textContent='更新中...';
   try{
-    const url=dir?`/api/skill/${name}/update?target=${encodeURIComponent(dir)}`:`/api/skill/${name}/update`;
-    const r=await fetch(url,{method:'PATCH'});const d=await r.json();
+    const d=await requestUpstreamUpdate(name,dir);
     if(d.ok){
       invalidateTargetsCache();
       await loadData();

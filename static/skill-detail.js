@@ -23,7 +23,7 @@ async function showSkill(name,dir,opts={}){
     }
     // 来源信息:从扫描结果 health.source_status 查(detect_source_local 检测的三信号:
     // steal-meta/.git/vercel-lock)。没扫描时 health 无 source_status,提示扫描后显示。
-    const SOURCE_LABELS={'steal-meta':'Steal安装','git-remote':'Git仓库','vercel-lock':'NPX安装','unknown':'未知(无来源留痕)'};
+    const SOURCE_LABELS={'steal-meta':'来源留痕','git-remote':'Git仓库','vercel-lock':'NPX安装','unknown':'未知(无来源留痕)'};
     let sourceInfo=null;
     try{
       if(typeof health!=='undefined'&&Array.isArray(health.source_status)){
@@ -86,7 +86,7 @@ function renderRecoveryPanel(name,dir){
   $('rec-panel').innerHTML=`
     <div style="border:1px solid var(--amber);border-radius:8px;padding:10px;background:var(--bg-card-alt);margin-top:4px">
       <div style="font-size:12px;font-weight:600;color:var(--amber);margin-bottom:4px">◆ 补来源</div>
-      <div style="font-size:11px;color:var(--text-muted);margin-bottom:8px;line-height:1.5">按 skill 名字搜 GitHub 仓库(优先你自己的)。搜不到可手动粘仓库地址。</div>
+      <div style="font-size:11px;color:var(--text-muted);margin-bottom:8px;line-height:1.5">按 skill 名字搜 GitHub 仓库(优先你自己的)。确认后先比对内容：一致就建立 commit 基线，不一致会询问是否快照后覆盖安装。</div>
       <div style="display:flex;gap:8px;align-items:center;margin-bottom:6px">
         <button class="btn btn-sm btn-primary" onclick="doSearchSource()">🔍 按名字搜来源</button>
         <span id="rec-status" style="font-size:11px;color:var(--text-muted)"></span>
@@ -97,7 +97,7 @@ function renderRecoveryPanel(name,dir){
         <div style="margin-top:6px;font-size:10px;color:var(--text-muted);line-height:1.4">支持仓库 / 子目录 / <b>SKILL.md 链接</b>(如 .../blob/main/SKILL.md),会 clone 解析列出 skills + hash 确认</div>
         <div style="margin-top:4px;display:flex;gap:6px;align-items:center">
           <input id="rec-manual-url" placeholder="仓库 URL / SKILL.md 链接 / owner-repo" style="flex:1;font-size:11px;font-family:var(--mono);padding:5px 8px;border-radius:6px;border:1px solid var(--border);background:var(--bg-card);color:var(--text)">
-          <button class="btn btn-sm" onclick="doAttachManual()">记录</button>
+          <button class="btn btn-sm" onclick="doAttachManual()">确认来源</button>
         </div>
         <div id="rec-manual-status" style="margin-top:4px;font-size:11px"></div>
       </details>
@@ -167,22 +167,61 @@ async function doRecoverSearch(){
     }).join('');
   }catch(e){$('rec-status').textContent='搜索失败: '+e.message;}
 }
-function _recoverMarkSolved(){
-  // attach 成功后乐观更新:① 从待补来源(unknown)移除 ② 加到上游(status unknown 待扫描确认版本)。
-  // 不然待补来源还显示 + 上游看不到(health 是扫描缓存,attach 不触发重扫)。不烧 API(status 用 unknown,扫描后更新)。
+function _recoverSkillDir(){
+  const nm=_recoverCtx.name,dir=_recoverCtx.dir||'';
+  return (nm&&dir.split('/').pop()===nm)?dir:(nm?dir.replace(/\/$/,'')+'/'+nm:dir);
+}
+function _recoverMarkSolved(result={}){
+  // attach 成功后按真实路径更新内存；后端同时 patch scan-result，刷新后也不会回退。
   if(typeof health==='undefined')return;
-  const nm=_recoverCtx.name, dir=_recoverCtx.dir||'';
-  const skillDir=(nm&&dir.split('/').pop()===nm)?dir:(nm?dir.replace(/\/$/,'')+'/'+nm:dir);
+  const nm=_recoverCtx.name,skillDir=_recoverSkillDir();
   const repo=_recoverCtx._lastRepo||'';
   if(Array.isArray(health.source_status)){
-    health.source_status=health.source_status.filter(s=>s.name!==nm);
+    health.source_status=health.source_status.filter(s=>{
+      const rowDir=(s.name&&(s.dir||'').split('/').pop()!==s.name)?`${(s.dir||'').replace(/\/$/,'')}/${s.name}`:(s.dir||'');
+      return !(s.name===nm&&rowDir===skillDir);
+    });
   }
   if(Array.isArray(health.upstream_sources)&&repo){
-    health.upstream_sources=health.upstream_sources.filter(s=>s.name!==nm);
-    health.upstream_sources.push({name:nm,dir:skillDir,repo,status:'unknown',source:'steal-meta',canonical_dir:skillDir});
+    health.upstream_sources=health.upstream_sources.filter(s=>!(s.name===nm&&(s.canonical_dir===skillDir||s.dir===skillDir)));
+    health.upstream_sources.push({
+      name:nm,dir:skillDir,repo,status:result.status||'baseline_unknown',
+      installed_commit:result.installed_commit||'',latest_commit:result.installed_commit||'',
+      error:result.status==='current'?'':'已记录来源，但未保存本地安装基线',
+      source:'steal-meta',canonical_dir:skillDir,
+    });
   }
   if(typeof renderUpstreamView==='function') renderUpstreamView();
   if(typeof renderIssues==='function') renderIssues();
+}
+
+async function _finishSourceRecovery(probe,pick,skillDir,statusEl){
+  if(pick.match&&!probe.commit)throw new Error('内容一致，但没有取得仓库 commit，未写入基线');
+  if(!pick.match){
+    const overwrite=confirm(`“${_recoverCtx.name}”本地内容与所选来源不一致。\n\n确定覆盖安装并建立基线吗？\n更新前会自动保留快照；取消则不改文件也不登记来源。`);
+    if(!overwrite){statusEl.innerHTML='<span style="color:var(--text-muted)">已取消，没有修改本地 skill。</span>';return false;}
+  }
+  const ref=probe.ref||'main';
+  const url=trackedSourceUrl(probe.repo,ref,pick.subdir||'');
+  statusEl.textContent=pick.match?'内容一致，正在建立基线...':'正在登记来源并覆盖安装...';
+  const attached=await fetch('/api/attach-source',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
+    skill_dir:skillDir,repo:probe.repo,subdir:pick.subdir||'',ref,url,
+    installed_commit:pick.match?probe.commit:'',
+  })}).then(r=>r.json());
+  if(!attached.ok)throw new Error(attached.error||'记录来源失败');
+  _recoverCtx._lastRepo=probe.repo;
+  _recoverMarkSolved(attached);
+  if(pick.match){
+    statusEl.innerHTML=`<span style="color:var(--green)">✓ 来源与本地内容一致，已建立基线 ${escapeHtml(probe.commit.slice(0,8))}</span>`;
+    toast(`已补来源并建立基线: ${probe.repo}`);
+    return true;
+  }
+  const updated=await requestUpstreamUpdate(_recoverCtx.name,skillDir);
+  await loadCachedScanResult();
+  if(!updated.ok)throw new Error(`来源已登记，但覆盖安装失败：${updated.error||'未知错误'}`);
+  statusEl.innerHTML=`<span style="color:var(--green)">✓ 已快照旧版本、覆盖安装并建立基线: ${escapeHtml(probe.repo)}</span>`;
+  toast(`已覆盖安装并建立基线: ${probe.repo}`);
+  return true;
 }
 async function doAttachSource(i){
   const c=_recoverCtx.candidates&&_recoverCtx.candidates[i];
@@ -190,22 +229,29 @@ async function doAttachSource(i){
   // 按名字搜候选(_byName):仓库无 path,subdir=''。内容搜候选:有 path 推 subdir。
   let subdir='';
   if(!c._byName&&c.path){const p=c.path.replace(/\/SKILL\.md$/i,'');subdir=p.startsWith('skills/')?p.slice(7):p;}
-  const nm=_recoverCtx.name,d=_recoverCtx.dir||'';
-  const skillDir=(nm&&d.split('/').pop()===nm)?d:(nm?d.replace(/\/$/,'')+'/'+nm:d);
-  $('rec-status').textContent='记录来源中...';
+  const nm=_recoverCtx.name;
+  const skillDir=_recoverSkillDir();
+  const probeUrl=c._byName
+    ?trackedSourceUrl(c.repo,c.ref||'main',subdir)
+    :(c.html_url||c.url||trackedSourceUrl(c.repo,c.ref||'main',subdir));
+  $('rec-status').textContent='校验仓库与本地内容中(clone 几秒)...';
   try{
-    const r=await fetch('/api/attach-source',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({skill_dir:skillDir,repo:c.repo,subdir,ref:'main',url:c.url||c.html_url||''})}).then(r=>r.json());
-    if(r.ok){toast('已记录来源: '+c.repo);$('rec-status').innerHTML=`<span style="color:var(--green)">✓ 已记录来源: ${escapeHtml(c.repo)}。下次二哥扫描(勾上游)可追溯版本。</span>`;$('rec-results').innerHTML='';_recoverCtx._lastRepo=c.repo;_recoverMarkSolved();}
-    else{$('rec-status').innerHTML=`<span style="color:var(--red)">${escapeHtml(r.error||'记录失败')}</span>`;}
-  }catch(e){$('rec-status').textContent='记录失败: '+e.message;}
+    const p=await fetch('/api/probe-source',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url:probeUrl,skill_dir:skillDir})}).then(r=>r.json());
+    if(!p.ok)throw new Error(p.error||'来源校验失败');
+    const choices=p.skills||[];
+    const pick=(subdir&&choices.find(s=>s.subdir===subdir))||choices.find(s=>s.match)||choices.find(s=>s.name===nm)||choices[0];
+    if(!pick)throw new Error('仓库里没有找到对应的 SKILL.md');
+    const done=await _finishSourceRecovery(p,pick,skillDir,$('rec-status'));
+    if(done)$('rec-results').innerHTML='';
+  }catch(e){$('rec-status').innerHTML=`<span style="color:var(--red)">${escapeHtml(e.message||'来源处理失败')}</span>`;}
 }
 async function doAttachManual(){
   const ms=$('rec-manual-status')||$('rec-status');  // 就近显示在手动 URL 区下方,不跳跃到上面
   const raw=($('rec-manual-url').value||'').trim();
   if(!raw){ms.innerHTML='<span style="color:var(--amber)">请粘贴仓库地址</span>';return;}
   const url=raw.startsWith('http')?raw:('https://github.com/'+raw.replace(/^github\.com\//,''));
-  const nm=_recoverCtx.name,d=_recoverCtx.dir||'';
-  const skillDir=(nm&&d.split('/').pop()===nm)?d:(nm?d.replace(/\/$/,'')+'/'+nm:d);
+  const nm=_recoverCtx.name;
+  const skillDir=_recoverSkillDir();
   ms.textContent='解析仓库确认中(clone 几秒)...';
   try{
     // 借用 install_skill 解析层:clone + 列 skills + hash 比对本地(2026-06-28)
@@ -214,10 +260,9 @@ async function doAttachManual(){
     const skills=p.skills||[];
     let pick=skills.find(s=>s.match)||skills.find(s=>s.name===nm)||skills[0];
     if(!pick){ms.innerHTML='<span style="color:var(--amber)">仓库里没找到 SKILL.md</span>';return;}
-    const r=await fetch('/api/attach-source',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({skill_dir:skillDir,repo:p.repo,subdir:pick.subdir,ref:'main',url})}).then(r=>r.json());
-    if(r.ok){toast(pick.match?('✓ 来源确认: '+p.repo):('⚠ 已记录: '+p.repo+' (内容不一致)'));ms.innerHTML=pick.match?`<span style="color:var(--green)">✓ 来源确认: ${escapeHtml(p.repo)} (内容一致,subdir=${pick.subdir||'根'})</span>`:`<span style="color:var(--amber)">⚠ 已记 ${escapeHtml(p.repo)} (${escapeHtml(pick.name)} 内容不一致,subdir=${pick.subdir||'根'})</span>`;$('rec-results').innerHTML='';_recoverCtx._lastRepo=p.repo;_recoverMarkSolved();}
-    else{ms.innerHTML=`<span style="color:var(--red)">${escapeHtml(r.error||'记录失败')}</span>`;}
-  }catch(e){ms.textContent='失败: '+e.message;}
+    const done=await _finishSourceRecovery(p,pick,skillDir,ms);
+    if(done)$('rec-results').innerHTML='';
+  }catch(e){ms.innerHTML=`<span style="color:var(--red)">${escapeHtml(e.message||'处理失败')}</span>`;}
 }
 function firstMeaningfulLine(text){
   return (text||'').split('\n').map(l=>l.trim()).find(l=>l&&l.length>8&&!l.startsWith('```'))||'';
