@@ -14,9 +14,11 @@ import time
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 
+from skilldash.cache_store import atomic_write_json, get_path_lock
 from skilldash.content_hash import record_content_hash
 from skilldash.discovery import _agent_from_path, _classify_skill_dir_detail, _is_skill_entry
 from skilldash.paths import CACHE_DIR
+from skilldash.skill_parser import parse_frontmatter
 from skilldash.source_ops import (
     check_upstream_status,
     create_snapshot,
@@ -83,22 +85,8 @@ class SkillRoutes:
             return
         try:
             content = skill_md.read_text(encoding="utf-8", errors="ignore")
-            # Extract description from frontmatter
-            desc = ""
-            if content.startswith("---"):
-                end = content.find("---", 3)
-                if end > 0:
-                    fm = content[3:end]
-                    for line in fm.split("\n"):
-                        if line.strip().startswith("description:"):
-                            desc = line.split(":", 1)[1].strip().strip("'\"")
-                            break
-            # Body (skip frontmatter)
-            body = content
-            if content.startswith("---"):
-                end = content.find("---", 3)
-                if end > 0:
-                    body = content[end + 3:].strip()
+            fm, body = parse_frontmatter(content)
+            desc = str(fm.get("description") or "").strip()
             qs = parse_qs(urlparse(self.path).query)
             if qs.get("full", [""])[0] == "1":
                 preview = body
@@ -274,6 +262,7 @@ class SkillRoutes:
                 self._json_response({"ok": False, "error": f"复制失败: {e}"}, 500)
                 return
 
+        self._invalidate_runtime_caches()
         self._json_response({"ok": True, "name": skill_name, "mode": mode, "output": output})
         self._log_history(
             "copy",
@@ -413,7 +402,7 @@ class SkillRoutes:
             # Batch update runs up to three requests concurrently. Serialize
             # the read-modify-write section so one completed status cannot
             # overwrite another request's cache patch.
-            with _SCAN_CACHE_UPDATE_LOCK:
+            with get_path_lock(cf):
                 data = json.loads(cf.read_text("utf-8"))
                 changed = False
                 for u in data.get("upstream_sources", []):
@@ -443,9 +432,7 @@ class SkillRoutes:
                             u["canonical_dir"] = up.get("canonical_dir", str(skill_dir))
                         changed = True
                 if changed:
-                    tmp = cf.with_suffix(".tmp")
-                    tmp.write_text(json.dumps(data, ensure_ascii=False), "utf-8")
-                    tmp.replace(cf)
+                    atomic_write_json(cf, data)
                 return changed
         except Exception:
             return False
@@ -662,6 +649,9 @@ class SkillRoutes:
                     d = target_path / td
                     if _is_skill_entry(d):
                         installed.append(td)
+
+                if installed:
+                    self._invalidate_runtime_caches()
 
                 self._json_response({
                     "ok": True,

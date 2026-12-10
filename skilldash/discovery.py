@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 from pathlib import Path
 
+from .cache_store import SingleFlight, atomic_write_json
 from .classification import _classify_skill, _read_skill_description
 from .host_inspectors import known_host_app_skill_roots, plugin_context_for_dir
 from .paths import CACHE_DIR, STATE_DIR
@@ -52,7 +54,89 @@ def _skill_entry_kind(skill_dir):
 # overlap scan) need a shared in-memory cache to avoid duplicate work.
 _DISCOVER_SKILL_DIRS_CACHE = None
 _DISCOVER_SKILL_DIRS_CACHE_TS = 0
+_DISCOVER_SKILL_DIRS_CACHE_HOME = None
 _DISCOVER_SKILL_DIRS_TTL = 60  # seconds
+_DISCOVER_CACHE_LOCK = threading.Lock()
+_DISCOVER_FLIGHT = SingleFlight()
+_BG_REFRESH_LOCK = threading.Lock()
+_BG_REFRESH_ACTIVE: set[str] = set()
+_DISCOVER_INDEX_VERSION = 1
+_DISCOVER_INDEX_FILENAME = "discovery-index.json"
+_PROCESS_HOME = str(Path.home().resolve())
+_DEFAULT_CACHE_DIR = CACHE_DIR
+
+_DISCOVER_COMMAND_DIRS_CACHE = None
+_DISCOVER_COMMAND_DIRS_CACHE_TS = 0
+_DISCOVER_COMMAND_DIRS_CACHE_HOME = None
+_DISCOVER_COMMAND_DIRS_TTL = 60  # seconds
+_COMMAND_CACHE_LOCK = threading.Lock()
+_COMMAND_FLIGHT = SingleFlight()
+
+_GLOBAL_CATS_FLIGHT = SingleFlight()
+
+# Heavy non-agent top-level dot-dirs under ~ that NEVER contain agent skills.
+_SHALLOW_SKIP = {
+    ".Trash", ".cache", ".git",
+    ".bun", ".npm", ".npm-global", ".npm-cache", ".nvm", ".cargo", ".rustup",
+    ".local", ".pyenv", ".conda", ".gradle", ".m2", ".docker", ".orbstack",
+    ".vscode-server", ".oh-my-zsh", ".android", ".cocoapods", ".pub-cache",
+    ".pnpm-store", ".pnpm", ".yarn", ".venv", "venv", "node_modules",
+    "__pycache__", ".go", ".gem", ".rbenv", ".nodenv", ".fnm", ".volta",
+    ".sdkman", ".jenv", ".asdf", ".mise", ".nix-profile", ".minikube",
+    ".kube", ".terraform.d", ".aws", ".gcloud", ".ssh", ".gnupg", ".cups",
+    ".zsh_sessions", ".bash_sessions", ".matplotlib", ".ipython", ".jupyter",
+    ".keras", ".torch", ".huggingface", ".ollama", ".lmstudio", ".playwright",
+    ".puppeteer", ".cypress", ".electron", ".electron-gyp", ".node-gyp",
+    ".deno", ".swiftpm", ".dart-tool", ".flutter", ".pub", ".nuget", ".dotnet",
+    ".sonar", ".sbt", ".ivy2", ".lein", ".cabal", ".stack", ".opam", ".mix",
+    ".hex", ".cpan", ".perlbrew", ".spicetify", ".steam", ".wine",
+    ".vagrant.d", ".virtualbox",
+}
+
+# Directories skipped at any depth during recursive walks.
+_SKIP_DEEP = {
+    ".git", ".Trash", "node_modules", "__pycache__", "venv", ".venv",
+    "env", "dist", "build", "logs", ".cache", ".npm", "Library",
+    ".snapshots", ".tmp", ".temp",
+    "target", ".next", ".nuxt", ".turbo", ".parcel-cache",
+    ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox",
+    "coverage", ".gradle", ".m2", "Pods", ".dart_tool",
+}
+
+# Heavy runtime/session/log/blob/cache subtrees directly inside agent dot-dirs.
+_AGENT_RUNTIME_SUBTREE_SKIP = {
+    "binaries", "blobs", "cache", "logs", "log", "tmp",
+    "sessions", "session-env", "shell-snapshots", "shell_snapshots",
+    "file-history", "traces", "telemetry", "transcripts",
+    "usage-data", "usage-data-zh", "paste-cache", "debug",
+    "diagnostics", "audit-log", "local_storage", "storage",
+    "clipboard-images", "knowledge-upload-tmp", "tasks", "todos",
+    "memory", "memery", "memories", "plans", "wbipc", "ipc",
+    "sqlite", "browser", "media", "generated_images", "node_repl",
+    "visualizations", "thread-writer-locks", "rollout-migrations",
+    "process_manager", "dictation-history", "computer-use",
+    "ambient-suggestions", "ai-tracking", "devices", "locks",
+    "nodes", "cron", "credentials", "identity", "tui", "canvas",
+    "session-delivery-queue", "editor-sdk-sandbox-ws",
+    "editor-sdk-static-cache", "file-tree-manifests",
+    "changes-detail", "changes-index", "space-history",
+    "product-snapshots", "automation-backups", "cloudstudio-deploy-history",
+    "unified-asset", "user-display", "plugin-account-state",
+    "plugin-marketplace-state-new", "extension-registry",
+    "claw-state", "cli-env", "agent-cli-prompt-vars",
+    "skill-cloud-sync", "tencent-docx", "security",
+    "ide", "handoffs", "statusline", "teams", "state",
+    ".migration-history", ".runtime", ".workbuddy-sqlite-migrations",
+}
+
+# Agent-specific heavy top-level subtrees that never hold skills
+# (note: .openclaw/workspace is intentionally NOT skipped because .openclaw/workspace/skills is real).
+_PER_AGENT_TOP_SKIP = {
+    ".workbuddy": {"workspace", "projects", "app", "external-packages"},
+    ".codebuddy": {"workspace", "projects", "app"},
+    ".claude": {"projects", "downloads", "skill-gallery"},
+    ".cursor": {"projects"},
+}
 
 
 EXTENSION_TYPE_META = {
@@ -177,6 +261,18 @@ def _is_in_git_repo(dir_path):
     return False
 
 
+def _fast_relative_to_home(path: Path, home: Path) -> tuple[bool, tuple[str, ...]]:
+    """Return (is_under_home, rel_parts) avoiding Path.resolve() on the common path."""
+    try:
+        return True, path.relative_to(home).parts
+    except ValueError:
+        pass
+    try:
+        return True, path.resolve().relative_to(home.resolve()).parts
+    except Exception:
+        return False, ()
+
+
 def _is_user_level_skill(dir_path):
     """Check if directory is a user-level (global) skill directory.
 
@@ -193,10 +289,10 @@ def _is_user_level_skill(dir_path):
     """
     try:
         home = Path.home()
-        path = Path(dir_path).resolve()
-
-        # Must be relative to home
-        rel_parts = path.relative_to(home).parts
+        path = Path(dir_path).expanduser()
+        under_home, rel_parts = _fast_relative_to_home(path, home)
+        if not under_home:
+            return False
 
         # User-level pattern: ~/.<agent>/skills/ 或其子分类目录
         # rel_parts[0] 必须是 dot-prefixed(agent 名,排除 ".." 上跳)
@@ -228,31 +324,20 @@ def _is_project_agent_skill(dir_path):
     - ~/.antigravity/extensions/.../skills → NOT project (home agent extension) ❌
     """
     try:
-        path = Path(dir_path).resolve()
-        home = Path.home().resolve()
-        
-        # Must not be directly under home (that's user-level)
-        try:
-            rel_parts = path.relative_to(home).parts
-            # If path is ~/.xxx/... (starts with dot-directory), check depth
+        path = Path(dir_path).expanduser()
+        home = Path.home()
+        under_home, rel_parts = _fast_relative_to_home(path, home)
+        if under_home:
+            # If path is ~/.xxx/... (starts with dot-directory), not a project
             if len(rel_parts) > 0 and rel_parts[0].startswith("."):
-                # This is under home's agent dir, not a project
-                # Unless it's explicitly in a projects-like subdirectory
-                # For now, treat all ~/.agent/... as non-project
                 return False
-        except ValueError:
-            # Not under home at all → could be project
-            pass
-        
-        # Check if path matches pattern: .../.agent/skills/
-        # Path should have at least: /some/path/.agent/skills
+
         parts = path.parts
         if len(parts) >= 2:
             # Last part should be "skills", second-to-last should be dot-prefixed
             if parts[-1] == "skills" and parts[-2].startswith(".") and not parts[-2].startswith(".."):
-                # Additional check: must be in a project-like location (not under ~/.agent/)
-                # Verify by checking if it's NOT directly under home
-                if path.parent.parent != home:
+                # Must not be directly under home (~/.agent/skills)
+                if not (under_home and len(rel_parts) == 2):
                     return True
     
     except Exception:
@@ -314,6 +399,23 @@ def _classify_skill_dir_detail(dir_path):
     p = str(path).replace("\\", "/").lower()
     padded_p = "/" + p.strip("/") + "/"
     home = Path.home()
+    under_home, home_rel_parts = _fast_relative_to_home(path, home)
+    rel_parts = home_rel_parts if under_home else path.parts
+    is_user_level = (
+        under_home
+        and len(home_rel_parts) >= 2
+        and home_rel_parts[0].startswith(".") and not home_rel_parts[0].startswith("..")
+        and home_rel_parts[1] == "skills"
+        and all(not pt.startswith(".") for pt in home_rel_parts[2:])
+    )
+    path_parts = path.parts
+    is_project_agent = (
+        not (under_home and len(home_rel_parts) > 0 and home_rel_parts[0].startswith("."))
+        and len(path_parts) >= 2
+        and path_parts[-1] == "skills"
+        and path_parts[-2].startswith(".") and not path_parts[-2].startswith("..")
+        and not (under_home and len(home_rel_parts) == 2)
+    )
     # Coarse path category — feeds the UI capability-bucket fallback and the
     # two layer branches below. Inlined from the former _classify_skill_dir so
     # the project has a single classification entry point.
@@ -324,15 +426,12 @@ def _classify_skill_dir_detail(dir_path):
         "bundled-marketplaces", "/install/cache/",
     )):
         category = "cache"
-    elif _is_user_level_skill(path):
+    elif is_user_level:
         category = "user"
-    elif _is_project_agent_skill(path):
+    elif is_project_agent:
         category = "project"
     else:
-        try:
-            _cat_rel = path.relative_to(home).parts
-        except ValueError:
-            _cat_rel = ()
+        _cat_rel = home_rel_parts if under_home else ()
         category = "project"
         if _cat_rel and _cat_rel[0].startswith("."):
             for _i, _pt in enumerate(_cat_rel):
@@ -369,10 +468,6 @@ def _classify_skill_dir_detail(dir_path):
             category = new_category
         evidence.append(reason)
 
-    try:
-        rel_parts = path.resolve().relative_to(home.resolve()).parts
-    except Exception:
-        rel_parts = path.parts
     top = rel_parts[0].lower() if rel_parts else ""
 
     # ── OpenClaw 三源精确分类(必须在通用 active-root/marketplace 分支之前) ──
@@ -380,11 +475,6 @@ def _classify_skill_dir_detail(dir_path):
     #   1. bundled:  ~/.npm-global/.../node_modules/openclaw/skills (vendor 内置,observe)
     #   2. shared:   ~/.openclaw/skills (软链层,指向 ~/.agents/skills;observe 不可删)
     #   3. workspace:~/.openclaw/workspace/skills (ClawHub 市场装的真实目录,manage)
-    try:
-        resolved_path = path.resolve()
-    except OSError:
-        resolved_path = path
-    rp_lower = str(resolved_path)
     is_openclaw_shared = (
         len(rel_parts) == 2
         and rel_parts[0] == ".openclaw"
@@ -536,12 +626,8 @@ def _classify_skill_dir_detail(dir_path):
     # (the app treats this as its user-data skills root, not a vendor cache).
     # 放在末尾覆盖 project-local fallback —— Application Support 路径会被
     # 上面的 category=project 分支误判成 project-local。
-    try:
-        app_support = home.resolve() / "Library" / "Application Support"
-        if path.resolve().is_relative_to(app_support):
-            mark("app-embedded", "manage", "desktop app embedded skills root", "user")
-    except (AttributeError, ValueError, OSError):
-        pass
+    if under_home and len(home_rel_parts) >= 2 and home_rel_parts[0] == "Library" and home_rel_parts[1] == "Application Support":
+        mark("app-embedded", "manage", "desktop app embedded skills root", "user")
 
     # Suspicious paths: temp/download/trash/node_modules — high-risk cleanup candidates
     suspicious_signals = [".trash", "/downloads/", "/tmp/", "node_modules", "/.cache/"]
@@ -631,53 +717,140 @@ def _sample_skill_names(skills_dir, limit=6):
         pass
     return names
 
-def _discover_skill_dirs(force=False):
-    """Discover all skill directories on the system.
-    Returns a list of Path objects pointing to directories that contain SKILL.md entries.
+def _discovery_index_path() -> Path:
+    return CACHE_DIR / _DISCOVER_INDEX_FILENAME
 
-    Discovery strategy (in order):
-    1. ~/.xxx/skills/ — any dot-prefixed agent directory with a skills/ subdir
-    2. ~/first-level/skills/ — non-hidden directories with a skills/ subdir
-    3. ~/projects/*//skills/ — project-level skill directories
-    4. .skill-dashboard.json config files (home-level + project-level)
-    5. custom-sources.json (user-defined paths)
 
-    force=True 时跳过 60s 进程缓存,强制重扫文件系统(/api/targets?refresh=1 透传到此,
-    实现"一键重新扫描"穿透三层缓存:前端 + 后端 _targets_cache + discovery 60s)。
+def _can_use_disk_index(home_key: str) -> bool:
+    """Allow disk index for the real home OR when CACHE_DIR was explicitly patched."""
+    return home_key == _PROCESS_HOME or CACHE_DIR != _DEFAULT_CACHE_DIR
+
+
+def _load_discovery_index(home_key: str) -> tuple[tuple[Path, ...], float] | None:
+    if not _can_use_disk_index(home_key):
+        return None
+    idx_path = _discovery_index_path()
+    try:
+        if not idx_path.is_file():
+            return None
+        data = json.loads(idx_path.read_text("utf-8"))
+        if not isinstance(data, dict):
+            return None
+        if data.get("version") != _DISCOVER_INDEX_VERSION:
+            return None
+        if data.get("home") != home_key:
+            return None
+        raw_dirs = data.get("dirs")
+        ts = float(data.get("ts", 0))
+        if not isinstance(raw_dirs, list):
+            return None
+        paths = tuple(Path(p) for p in raw_dirs if isinstance(p, str) and p)
+        return paths, ts
+    except Exception:
+        return None
+
+
+def _save_discovery_index(home_key: str, paths: list[Path] | tuple[Path, ...], ts: float) -> None:
+    if not _can_use_disk_index(home_key):
+        return
+    try:
+        payload = {
+            "version": _DISCOVER_INDEX_VERSION,
+            "home": home_key,
+            "ts": ts,
+            "dirs": [str(p) for p in paths],
+        }
+        atomic_write_json(_discovery_index_path(), payload, fsync=False)
+    except Exception:
+        pass
+
+
+def invalidate_discovery_cache(clear_disk: bool = False) -> None:
+    """Clear in-memory (and optionally on-disk) discovery caches."""
+    global _DISCOVER_SKILL_DIRS_CACHE, _DISCOVER_SKILL_DIRS_CACHE_TS, _DISCOVER_SKILL_DIRS_CACHE_HOME
+    global _DISCOVER_COMMAND_DIRS_CACHE, _DISCOVER_COMMAND_DIRS_CACHE_TS, _DISCOVER_COMMAND_DIRS_CACHE_HOME
+    with _DISCOVER_CACHE_LOCK:
+        _DISCOVER_SKILL_DIRS_CACHE = None
+        _DISCOVER_SKILL_DIRS_CACHE_TS = 0
+        _DISCOVER_SKILL_DIRS_CACHE_HOME = None
+    with _COMMAND_CACHE_LOCK:
+        _DISCOVER_COMMAND_DIRS_CACHE = None
+        _DISCOVER_COMMAND_DIRS_CACHE_TS = 0
+        _DISCOVER_COMMAND_DIRS_CACHE_HOME = None
+    if clear_disk:
+        try:
+            _discovery_index_path().unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _has_skill_md(d, cache=None):
+    """Check if directory contains at least one */SKILL.md entry.
+
+    Uses os.scandir to avoid pathlib overhead and an optional cache dict
+    keyed by resolved path string to avoid rescanning the same directory.
     """
-    global _DISCOVER_SKILL_DIRS_CACHE, _DISCOVER_SKILL_DIRS_CACHE_TS
-    now = time.time()
-    if not force and _DISCOVER_SKILL_DIRS_CACHE is not None and (now - _DISCOVER_SKILL_DIRS_CACHE_TS) < _DISCOVER_SKILL_DIRS_TTL:
-        return list(_DISCOVER_SKILL_DIRS_CACHE)
+    key = None
+    if cache is not None:
+        try:
+            key = str(Path(d).resolve())
+        except Exception:
+            key = None
+        if key in cache:
+            return cache[key]
+    try:
+        with os.scandir(d) as it:
+            for entry in it:
+                try:
+                    if entry.is_dir(follow_symlinks=False) or entry.is_symlink():
+                        if os.path.exists(os.path.join(entry.path, "SKILL.md")):
+                            if key is not None:
+                                cache[key] = True
+                            return True
+                except OSError:
+                    continue
+        if key is not None:
+            cache[key] = False
+        return False
+    except Exception:
+        return False
 
-    home = Path.home()
+
+def _scan_skill_dirs_uncached(home: Path, home_key: str) -> tuple[Path, ...]:
+    """Perform a full single-pass os.scandir() discovery of skill directories."""
+    global _DISCOVER_SKILL_DIRS_CACHE, _DISCOVER_SKILL_DIRS_CACHE_TS, _DISCOVER_SKILL_DIRS_CACHE_HOME
+    now = time.time()
+    try:
+        home_resolved = home.resolve()
+    except OSError:
+        home_resolved = home
+
     candidates = []
     seen_paths = set()
-    validated_paths = set()  # dirs already confirmed by _has_skill_md
-    _resolved_inodes = set()  # (st_dev, st_ino) for samefile dedup (macOS case-insensitive FS)
+    validated_paths = set()
+    _resolved_inodes = set()
     _has_skill_md_cache = {}
 
     def add_dir(d, _validated=False):
-        d = d.resolve()
-        if not d.is_dir() or str(d) in seen_paths:
+        try:
+            d = Path(d).resolve()
+        except OSError:
+            return
+        ds = str(d)
+        if ds in seen_paths or not d.is_dir():
             return
         # OpenClaw container roots(~/.openclaw/workspace 和 ~/.openclaw/extensions)
-        # 本身不是 skills 库——它们的 */skills 子目录才是。deep scan 会因为
-        # workspace/skills 容器把 workspace/ 根也误抓成 skill 目录,这里过滤掉。
+        # 本身不是 skills 库——它们的 */skills 子目录才是。
         try:
-            rel_to_home = d.relative_to(home.resolve())
+            rel_to_home = d.relative_to(home_resolved)
             if (len(rel_to_home.parts) == 2
                     and rel_to_home.parts[0] == ".openclaw"
                     and rel_to_home.parts[1] in ("workspace", "extensions")):
                 return
         except ValueError:
             pass
-        # 包缓存/Python 包目录不是 agent skill 库,是包内部文件(bun/npm install cache、
-        # uv 工具、site-packages)。包可能自带 SKILL.md 被误识别成 skill 目录,排除出 targets。
-        # 2026-07-08:实测 ~/.bun/install/cache/fallow@.../skills、~/.local/share/uv/tools/
-        # graphifyy/.../site-packages 被推成伪 agent "bun"/"local",收紧。
-        _s = str(d)
-        if any(sig in _s for sig in ("/install/cache/", "/site-packages/",
+        # 包缓存/Python 包目录不是 agent skill 库
+        if any(sig in ds for sig in ("/install/cache/", "/site-packages/",
                                      "/.local/share/uv/tools/",
                                      "\\install\\cache\\", "\\site-packages\\")):
             return
@@ -690,191 +863,216 @@ def _discover_skill_dirs(force=False):
             _resolved_inodes.add(inode_key)
         except OSError:
             return
-        seen_paths.add(str(d))
+        seen_paths.add(ds)
         candidates.append(d)
         if _validated:
-            validated_paths.add(str(d))
+            validated_paths.add(ds)
 
-    # 1. ~/.xxx/ — any dot-prefixed agent directory
-    #    Only skip genuine system junk. Everything else: let SKILL.md validation decide.
-    _SKIP_DEEP = {".git", ".Trash", "node_modules", "__pycache__", "venv", ".venv",
-                  "env", "dist", "build", "logs", ".cache", ".npm", "Library",
-                  ".snapshots", ".tmp", ".temp"}
-    # Shallow skip: only dirs that are DEFINITELY not agents (system caches, build tools)
-    _SHALLOW_SKIP = {".Trash", ".cache", ".git"}
-
-    def _has_skill_md(d, cache=None):
-        """Check if directory contains at least one */SKILL.md entry.
-
-        Uses os.scandir to avoid pathlib overhead and an optional cache dict
-        keyed by resolved path string to avoid rescanning the same directory.
-        """
-        key = None
-        if cache is not None:
+    def _walk_agent_single_pass(cur_path: str, cur_name: str, parent_name: str,
+                                top_agent: str, max_depth: int = 7, depth: int = 0) -> bool:
+        """Single-pass os.scandir() walker. Returns True if cur_path itself has SKILL.md."""
+        if depth >= max_depth:
             try:
-                key = str(Path(d).resolve())
-            except Exception:
-                key = None
-            if key in cache:
-                return cache[key]
+                return os.path.exists(os.path.join(cur_path, "SKILL.md"))
+            except OSError:
+                return False
+
+        has_own = False
+        child_dirs = []  # (name, path, is_symlink)
+        per_agent_skip = _PER_AGENT_TOP_SKIP.get(top_agent, ()) if depth == 0 else ()
         try:
-            with os.scandir(d) as it:
+            with os.scandir(cur_path) as it:
                 for entry in it:
-                    if entry.is_dir(follow_symlinks=False) or entry.is_symlink():
-                        try:
-                            if os.path.exists(os.path.join(entry.path, "SKILL.md")):
-                                if key is not None:
-                                    cache[key] = True
-                                return True
-                        except OSError:
-                            continue
-            if key is not None:
-                cache[key] = False
-            return False
-        except Exception:
-            return False
-
-    def _scan_agent_deep(root, max_depth=7, _depth=0):
-        """Deep scan within agent dirs for marketplaces/backups/extensions/plugins.
-
-        Only stops at container dirs (own SKILL.md + children with SKILL.md)
-        and max depth. All other recursion proceeds normally.
-        Noise filtering is handled in _list_targets post-processing.
-        """
-        if _depth >= max_depth:
-            return
-        try:
-            for entry in root.iterdir():
-                if not entry.is_dir() or entry.name in _SKIP_DEEP:
-                    continue
-                has_sub = _has_skill_md(entry, _has_skill_md_cache)
-                has_own = os.path.exists(os.path.join(str(entry), "SKILL.md"))
-                is_container = has_own and has_sub
-                if has_sub:
-                    # Container inside skills/ -> skip (parent already shows it)
-                    if is_container and root.name == "skills":
+                    ename = entry.name
+                    if ename == "SKILL.md":
+                        has_own = True
                         continue
-                    add_dir(entry, _validated=True)
-                # Don't recurse into containers — sub-skills are internal
-                if is_container:
-                    continue
-                _scan_agent_deep(entry, max_depth, _depth + 1)
-        except (PermissionError, OSError):
-            pass
-
-    try:
-        for entry in home.iterdir():
-            if not entry.is_dir():
-                continue
-            name = entry.name
-            if name in _SHALLOW_SKIP or (name.startswith(".") and name.startswith("..")):
-                continue
-            if name.startswith("."):
-                skills_dir = entry / "skills"
-                has_skills = skills_dir.is_dir()
-                if has_skills:
-                    # Standard: skills/ + its subdirs
-                    add_dir(skills_dir)
+                    if ename in _SKIP_DEEP:
+                        continue
+                    if depth == 0 and (ename in _AGENT_RUNTIME_SUBTREE_SKIP or ename in per_agent_skip):
+                        continue
                     try:
-                        for sub in skills_dir.iterdir():
+                        is_link = entry.is_symlink()
+                        if is_link:
+                            child_dirs.append((ename, entry.path, True))
+                        elif entry.is_dir(follow_symlinks=False):
+                            child_dirs.append((ename, entry.path, False))
+                    except OSError:
+                        continue
+        except (PermissionError, OSError):
+            return False
+
+        # If this directory itself has SKILL.md, check direct children for container detection
+        # without recursing into leaf skill resource dirs (scripts/, references/, assets/).
+        if has_own:
+            has_sub = False
+            for _cname, cpath, _clink in child_dirs:
+                try:
+                    if os.path.exists(os.path.join(cpath, "SKILL.md")):
+                        has_sub = True
+                        break
+                except OSError:
+                    continue
+            if has_sub and depth >= 1 and parent_name != "skills":
+                add_dir(cur_path, _validated=True)
+            return True
+
+        has_sub = False
+        for cname, cpath, is_link in child_dirs:
+            if is_link:
+                try:
+                    if os.path.exists(os.path.join(cpath, "SKILL.md")):
+                        has_sub = True
+                except OSError:
+                    continue
+            else:
+                if _walk_agent_single_pass(cpath, cname, cur_name, top_agent, max_depth, depth + 1):
+                    has_sub = True
+
+        if has_sub and depth >= 1:
+            add_dir(cur_path, _validated=True)
+        return False
+
+    # Single scan of home directory for steps 1, 2, 3, and 5b
+    home_dot_dirs = []
+    home_non_dot_dirs = []
+    try:
+        with os.scandir(home) as it:
+            for entry in it:
+                try:
+                    if not entry.is_dir():
+                        continue
+                except OSError:
+                    continue
+                name = entry.name
+                if name.startswith("."):
+                    if name in _SHALLOW_SKIP or name.startswith(".."):
+                        continue
+                    home_dot_dirs.append((name, entry.path))
+                else:
+                    home_non_dot_dirs.append((name, entry.path))
+    except (PermissionError, OSError):
+        pass
+
+    # 1. ~/.xxx/ — dot-prefixed agent directories
+    for name, entry_path in home_dot_dirs:
+        skills_path = os.path.join(entry_path, "skills")
+        if os.path.isdir(skills_path):
+            add_dir(skills_path)
+            try:
+                with os.scandir(skills_path) as sit:
+                    for sub in sit:
+                        try:
                             if not sub.is_dir():
                                 continue
-                            # Container check: if a dir has its own SKILL.md AND
-                            # children with SKILL.md, it's a skill package (e.g.
-                            # gstack/ with 53 sub-skills).  Skip it — the package
-                            # is already visible as a skill within the parent
-                            # target, and its sub-skills shouldn't be flattened.
-                            has_own = os.path.exists(os.path.join(str(sub), "SKILL.md"))
-                            if has_own and _has_skill_md(sub, _has_skill_md_cache):
-                                continue
-                            add_dir(sub)
-                    except (PermissionError, OSError):
-                        pass
-                # Deep scan for ALL .xxx dirs (not just confirmed agents)
-                # This catches: .config/opencode/skills/, .antigravity/extensions/,
-                # .alice/backups/, .openclaw/workspace/, etc.
-                _scan_agent_deep(entry, max_depth=7)
-    except (PermissionError, OSError):
-        pass
+                        except OSError:
+                            continue
+                        sub_path = sub.path
+                        has_own = os.path.exists(os.path.join(sub_path, "SKILL.md"))
+                        if has_own and _has_skill_md(sub_path, _has_skill_md_cache):
+                            continue
+                        add_dir(sub_path)
+            except (PermissionError, OSError):
+                pass
+        _walk_agent_single_pass(entry_path, name, "", name, max_depth=7, depth=0)
 
     # 2. ~/first-level/ — non-hidden directories
-    #    Checks: skills/ subdir + dirs that directly contain SKILL.md entries
-    try:
-        for entry in home.iterdir():
-            if not entry.is_dir() or entry.name.startswith("."):
-                continue
-            name = entry.name
-            skills_dir = entry / "skills"
-            if skills_dir.is_dir():
-                add_dir(skills_dir)
-            # Also check if the dir itself is a skills collection (e.g., ~/AI-Skills/)
-            if name not in ("Downloads", "Documents", "Desktop", "Movies", "Music", "Pictures", "Public"):
-                if _has_skill_md(entry, _has_skill_md_cache):
-                    add_dir(entry, _validated=True)
-    except (PermissionError, OSError):
-        pass
+    _NON_COLLECTION_HOME_DIRS = {
+        "Downloads", "Documents", "Desktop", "Movies", "Music", "Pictures", "Public", "Library",
+    }
+    for name, entry_path in home_non_dot_dirs:
+        skills_path = os.path.join(entry_path, "skills")
+        if os.path.isdir(skills_path):
+            add_dir(skills_path)
+        if name not in _NON_COLLECTION_HOME_DIRS:
+            if _has_skill_md(entry_path, _has_skill_md_cache):
+                add_dir(entry_path, _validated=True)
 
-    # 2b. ~/Downloads/ — scan subdirs for skill collections + .agent/skills (depth 3)
+    # 2b. ~/Downloads/ — scan subdirs for skill collections + .agent/skills
     downloads = home / "Downloads"
     if downloads.is_dir():
         try:
-            for d in downloads.iterdir():
-                if not d.is_dir():
-                    continue
-                if _has_skill_md(d, _has_skill_md_cache):
-                    add_dir(d, _validated=True)
-                _scan_agent_deep(d, max_depth=2, _depth=1)
-                
-                # Also check for .agent/skills within downloads subdirs
-                # This catches: ~/Downloads/vault_template/.claude/skills
-                for agent_name in [".claude", ".kiro", ".cursor", ".codex", ".alice"]:
-                    agent_dir = d / agent_name
-                    if agent_dir.is_dir():
-                        skills_path = agent_dir / "skills"
-                        if skills_path.is_dir():
+            with os.scandir(downloads) as dit:
+                for d in dit:
+                    try:
+                        if not d.is_dir():
+                            continue
+                    except OSError:
+                        continue
+                    d_path = d.path
+                    if _has_skill_md(d_path, _has_skill_md_cache):
+                        add_dir(d_path, _validated=True)
+                    _walk_agent_single_pass(d_path, d.name, "Downloads", "", max_depth=2, depth=1)
+                    for agent_name in (".claude", ".kiro", ".cursor", ".codex", ".alice"):
+                        skills_path = os.path.join(d_path, agent_name, "skills")
+                        if os.path.isdir(skills_path):
                             add_dir(skills_path)
         except (PermissionError, OSError):
             pass
 
-    # 3. ~/projects/*//skills/ — project-level skill directories
-    #    Recursive scan using os.walk to find .agent/skills at any depth (like skill-discover)
-    _project_roots_seen = set()  # inode dedup for project root dirs
-    for entry in home.iterdir():
-        if not entry.is_dir() or entry.name.startswith("."):
-            continue
-        # Only scan common project root names (case-insensitive match)
-        if entry.name.lower() not in ("projects", "code", "workspace", "dev", "work", "src", "repos"):
+    # 3. ~/projects/*//skills/ — project-level skill directories (single os.scandir walk)
+    _project_roots_seen = set()
+    _PROJECT_ROOT_NAMES = {"projects", "code", "workspace", "dev", "work", "src", "repos"}
+    _CFG_ROOT_NAMES = {"projects", "code", "workspace"}
+
+    def _walk_project_skills(cur_path: str, depth: int = 0) -> None:
+        if depth >= 5:
+            return
+        try:
+            with os.scandir(cur_path) as it:
+                for entry in it:
+                    ename = entry.name
+                    if ename in _SKIP_DEEP:
+                        continue
+                    try:
+                        if not entry.is_dir(follow_symlinks=False):
+                            continue
+                    except OSError:
+                        continue
+                    epath = entry.path
+                    if ename.startswith(".") and not ename.startswith(".."):
+                        sp = os.path.join(epath, "skills")
+                        if os.path.isdir(sp):
+                            add_dir(sp)
+                    _walk_project_skills(epath, depth + 1)
+        except (PermissionError, OSError):
+            pass
+
+    for name, entry_path in home_non_dot_dirs:
+        low_name = name.lower()
+        if low_name not in _PROJECT_ROOT_NAMES:
             continue
         try:
-            st = entry.stat()
+            st = os.stat(entry_path)
             inode_key = (st.st_dev, st.st_ino)
             if inode_key in _project_roots_seen:
                 continue
             _project_roots_seen.add(inode_key)
         except OSError:
             continue
-        
-        # Recursive scan for .agent/skills/ directories (inspired by skill-discover)
-        try:
-            for root, dirs, _files in os.walk(entry):
-                # Calculate depth from project root
-                depth = root.count(os.sep) - str(entry).count(os.sep)
-                if depth >= 5:  # Max depth 5 to avoid going too deep
-                    del dirs[:]
-                    continue
-                
-                # Filter out system junk directories
-                dirs[:] = [d for d in dirs if d not in _SKIP_DEEP]
-                
-                # Check if current directory is an agent config dir (.claude, .kiro, etc.)
-                root_basename = os.path.basename(root)
-                if root_basename.startswith(".") and not root_basename.startswith(".."):
-                    # This is a .agent directory, check for skills/ subdirectory
-                    skills_path = Path(root) / "skills"
-                    if skills_path.is_dir():
-                        add_dir(skills_path)
-        except (PermissionError, OSError):
-            pass
+
+        _walk_project_skills(entry_path, depth=0)
+
+        # Also inspect immediate project children for .skill-dashboard.json
+        if low_name in _CFG_ROOT_NAMES:
+            try:
+                with os.scandir(entry_path) as pit:
+                    for proj in pit:
+                        try:
+                            if not proj.is_dir():
+                                continue
+                        except OSError:
+                            continue
+                        cfg_file = os.path.join(proj.path, ".skill-dashboard.json")
+                        if os.path.isfile(cfg_file):
+                            try:
+                                pcfg = json.loads(Path(cfg_file).read_text("utf-8"))
+                                for p in pcfg.get("paths", []):
+                                    add_dir(Path(p).expanduser())
+                            except Exception:
+                                pass
+            except (PermissionError, OSError):
+                pass
 
     # 4. Host app bundled skill roots found by host inspectors.
     for skill_root in known_host_app_skill_roots():
@@ -890,32 +1088,6 @@ def _discover_skill_dirs(force=False):
     # 5b. Environment variables
     for p in _env_roots("CLAUDE_SKILL_ROOTS"):
         add_dir(Path(p).expanduser())
-    for entry in home.iterdir():
-        if not entry.is_dir() or entry.name.startswith("."):
-            continue
-        if entry.name.lower() not in ("projects", "code", "workspace"):
-            continue
-        try:
-            st = entry.stat()
-            inode_key = (st.st_dev, st.st_ino)
-            if inode_key in _project_roots_seen:
-                continue
-        except OSError:
-            continue
-        try:
-            for proj in entry.iterdir():
-                if not proj.is_dir():
-                    continue
-                cfg_file = proj / ".skill-dashboard.json"
-                if cfg_file.exists():
-                    try:
-                        cfg = json.loads(cfg_file.read_text("utf-8"))
-                        for p in cfg.get("paths", []):
-                            add_dir(Path(p).expanduser())
-                    except Exception:
-                        pass
-        except (PermissionError, OSError):
-            pass
 
     # 6. Custom sources (legacy)
     try:
@@ -927,94 +1099,188 @@ def _discover_skill_dirs(force=False):
         pass
 
     # Filter: must contain SKILL.md entries, exclude Trash
-    # Skip re-check for dirs already validated by _has_skill_md during scan
-    result = [d for d in candidates
-              if ".Trash" not in str(d)
-              and d.is_dir()
-              and (str(d) in validated_paths
-                   or _has_skill_md(d, _has_skill_md_cache))]
-    _DISCOVER_SKILL_DIRS_CACHE = tuple(result)
-    _DISCOVER_SKILL_DIRS_CACHE_TS = now
+    result = tuple(
+        d for d in candidates
+        if ".Trash" not in str(d)
+        and d.is_dir()
+        and (str(d) in validated_paths or _has_skill_md(d, _has_skill_md_cache))
+    )
+    with _DISCOVER_CACHE_LOCK:
+        _DISCOVER_SKILL_DIRS_CACHE = result
+        _DISCOVER_SKILL_DIRS_CACHE_TS = now
+        _DISCOVER_SKILL_DIRS_CACHE_HOME = home_key
+    _save_discovery_index(home_key, result, now)
     return result
 
-def _discover_command_dirs():
-    """Discover all command directories on the system.
 
-    Command directories contain .md files (not SKILL.md subdirs).
-    Primary pattern: ~/.claude/commands/ and .claude/commands/ under projects.
+def _trigger_background_refresh(home: Path, home_key: str) -> bool:
+    """Trigger at most one background daemon thread to refresh the discovery cache."""
+    with _BG_REFRESH_LOCK:
+        if home_key in _BG_REFRESH_ACTIVE:
+            return False
+        _BG_REFRESH_ACTIVE.add(home_key)
+
+    def _worker() -> None:
+        try:
+            _DISCOVER_FLIGHT.do(home_key, lambda: _scan_skill_dirs_uncached(home, home_key))
+        except Exception:
+            pass
+        finally:
+            with _BG_REFRESH_LOCK:
+                _BG_REFRESH_ACTIVE.discard(home_key)
+
+    t = threading.Thread(target=_worker, name="skilldash-discovery-refresh", daemon=True)
+    t.start()
+    return True
+
+
+def _discover_skill_dirs(force=False, *, force_refresh=False, blocking=False):
+    """Discover all skill directories on the system.
+    Returns a list of Path objects pointing to directories that contain SKILL.md entries.
+
+    Supports stale-while-revalidate (SWR) via a persisted disk index at
+    `.data/cache/discovery-index.json` plus a SingleFlight lock so concurrent
+    callers share one filesystem scan instead of thundering-herding.
+
+    force / force_refresh=True: bypass cache and run a fresh blocking scan.
+    blocking=True: bypass stale SWR fast-path if cache is cold or expired.
     """
+    global _DISCOVER_SKILL_DIRS_CACHE, _DISCOVER_SKILL_DIRS_CACHE_TS, _DISCOVER_SKILL_DIRS_CACHE_HOME
+    effective_force = bool(force or force_refresh)
     home = Path.home()
+    try:
+        home_key = str(home.resolve())
+    except OSError:
+        home_key = str(home)
+    now = time.time()
+
+    if not effective_force:
+        with _DISCOVER_CACHE_LOCK:
+            if (_DISCOVER_SKILL_DIRS_CACHE is not None
+                    and _DISCOVER_SKILL_DIRS_CACHE_HOME == home_key):
+                if (now - _DISCOVER_SKILL_DIRS_CACHE_TS) < _DISCOVER_SKILL_DIRS_TTL:
+                    return list(_DISCOVER_SKILL_DIRS_CACHE)
+                if not blocking:
+                    stale = list(_DISCOVER_SKILL_DIRS_CACHE)
+                    _trigger_background_refresh(home, home_key)
+                    return stale
+
+        if not blocking:
+            disk = _load_discovery_index(home_key)
+            if disk is not None:
+                disk_paths, disk_ts = disk
+                with _DISCOVER_CACHE_LOCK:
+                    if (_DISCOVER_SKILL_DIRS_CACHE is None
+                            or _DISCOVER_SKILL_DIRS_CACHE_HOME != home_key):
+                        _DISCOVER_SKILL_DIRS_CACHE = disk_paths
+                        _DISCOVER_SKILL_DIRS_CACHE_TS = disk_ts
+                        _DISCOVER_SKILL_DIRS_CACHE_HOME = home_key
+                if (now - disk_ts) >= _DISCOVER_SKILL_DIRS_TTL:
+                    _trigger_background_refresh(home, home_key)
+                return list(disk_paths)
+
+    return list(_DISCOVER_FLIGHT.do(home_key, lambda: _scan_skill_dirs_uncached(home, home_key)))
+
+
+def _scan_command_dirs_uncached(home: Path, home_key: str) -> tuple[Path, ...]:
+    """Scan agent dot-dirs and project roots for command directories using os.scandir()."""
+    global _DISCOVER_COMMAND_DIRS_CACHE, _DISCOVER_COMMAND_DIRS_CACHE_TS, _DISCOVER_COMMAND_DIRS_CACHE_HOME
+    now = time.time()
     candidates = []
     seen = set()
 
     def add_dir(d):
-        d = d.resolve()
-        if not d.is_dir() or str(d) in seen:
+        try:
+            d = Path(d).resolve()
+        except OSError:
             return
-        seen.add(str(d))
+        ds = str(d)
+        if ds in seen or not d.is_dir():
+            return
+        seen.add(ds)
         candidates.append(d)
 
     # Agent roots: ~/.xxx/commands/
     try:
-        for entry in home.iterdir():
-            if not entry.is_dir() or not entry.name.startswith("."):
-                continue
-            commands_dir = entry / "commands"
-            if commands_dir.is_dir():
-                add_dir(commands_dir)
+        with os.scandir(home) as it:
+            for entry in it:
+                name = entry.name
+                if not name.startswith(".") or name in _SHALLOW_SKIP or name.startswith(".."):
+                    continue
+                try:
+                    if not entry.is_dir():
+                        continue
+                except OSError:
+                    continue
+                commands_path = os.path.join(entry.path, "commands")
+                if os.path.isdir(commands_path):
+                    add_dir(commands_path)
     except (PermissionError, OSError):
         pass
 
-    # Project-level: recursively scan common project roots for commands/ dirs.
-    # This catches .claude/commands, src/commands, cli-anything-plugin/commands, etc.
-    _CMD_SKIP = {"node_modules", ".git", "__pycache__", "venv", ".venv", "env",
-                 "dist", "build", "logs", ".cache", ".npm", "Library",
-                 ".snapshots", ".tmp", ".temp", ".Trash"}
+    _CMD_SKIP = _SKIP_DEEP
 
     def _is_command_dir(d):
         """A directory is a command dir if it contains .md files and no SKILL.md subdirs."""
-        if not d.is_dir():
-            return False
         has_md = False
         try:
-            for f in d.iterdir():
-                if f.name in _CMD_SKIP:
-                    continue
-                if f.is_file() and f.suffix == ".md":
-                    has_md = True
-                if f.is_dir() and (f / "SKILL.md").exists():
-                    return False
+            with os.scandir(d) as it:
+                for f in it:
+                    if f.name in _CMD_SKIP:
+                        continue
+                    try:
+                        if f.is_file() and f.name.endswith(".md"):
+                            has_md = True
+                        elif f.is_dir() and os.path.exists(os.path.join(f.path, "SKILL.md")):
+                            return False
+                    except OSError:
+                        continue
         except (PermissionError, OSError):
             return False
         return has_md
 
-    def _scan_project_commands(root, max_depth=5, _depth=0):
-        if _depth >= max_depth:
+    def _scan_project_commands(root_path: str, max_depth: int = 5, depth: int = 0) -> None:
+        if depth >= max_depth:
             return
         try:
-            for entry in root.iterdir():
-                if not entry.is_dir() or entry.name in _CMD_SKIP:
-                    continue
-                # Direct commands/ dir
-                if entry.name == "commands" and _is_command_dir(entry):
-                    add_dir(entry)
-                # .xxx/commands/ (e.g. .claude/commands)
-                if entry.name.startswith(".") and not entry.name.startswith(".."):
-                    commands_dir = entry / "commands"
-                    if commands_dir.is_dir() and _is_command_dir(commands_dir):
-                        add_dir(commands_dir)
-                    # .xxx/skills/ that only holds .md files is likely misnamed commands
-                    skills_dir = entry / "skills"
-                    if skills_dir.is_dir() and _is_command_dir(skills_dir):
-                        add_dir(skills_dir)
-                _scan_project_commands(entry, max_depth, _depth + 1)
+            with os.scandir(root_path) as it:
+                for entry in it:
+                    ename = entry.name
+                    if ename in _CMD_SKIP:
+                        continue
+                    try:
+                        if not entry.is_dir(follow_symlinks=False):
+                            continue
+                    except OSError:
+                        continue
+                    epath = entry.path
+                    if ename == "commands" and _is_command_dir(epath):
+                        add_dir(epath)
+                    if ename.startswith(".") and not ename.startswith(".."):
+                        commands_dir = os.path.join(epath, "commands")
+                        if os.path.isdir(commands_dir) and _is_command_dir(commands_dir):
+                            add_dir(commands_dir)
+                        skills_dir = os.path.join(epath, "skills")
+                        if os.path.isdir(skills_dir) and _is_command_dir(skills_dir):
+                            add_dir(skills_dir)
+                    _scan_project_commands(epath, max_depth, depth + 1)
         except (PermissionError, OSError):
             pass
 
+    _seen_proj_inodes = set()
     for root_name in ("projects", "code", "workspace", "dev", "work", "src", "repos"):
         root = home / root_name
-        if root.is_dir():
-            _scan_project_commands(root, max_depth=5)
+        if not root.is_dir():
+            continue
+        try:
+            st = root.stat()
+            ikey = (st.st_dev, st.st_ino)
+            if ikey in _seen_proj_inodes:
+                continue
+            _seen_proj_inodes.add(ikey)
+        except OSError:
+            continue
+        _scan_project_commands(str(root), max_depth=5)
 
     # Config files
     cfg = _read_skill_dashboard_config()
@@ -1025,7 +1291,35 @@ def _discover_command_dirs():
     for p in _env_roots("CLAUDE_COMMAND_ROOTS"):
         add_dir(Path(p).expanduser())
 
-    return [d for d in candidates if _is_command_dir(d)]
+    result = tuple(d for d in candidates if _is_command_dir(d))
+    with _COMMAND_CACHE_LOCK:
+        _DISCOVER_COMMAND_DIRS_CACHE = result
+        _DISCOVER_COMMAND_DIRS_CACHE_TS = now
+        _DISCOVER_COMMAND_DIRS_CACHE_HOME = home_key
+    return result
+
+
+def _discover_command_dirs(force=False):
+    """Discover all command directories on the system (TTL + SingleFlight cached).
+
+    Command directories contain .md files (not SKILL.md subdirs).
+    Primary pattern: ~/.claude/commands/ and .claude/commands/ under projects.
+    """
+    home = Path.home()
+    try:
+        home_key = str(home.resolve())
+    except OSError:
+        home_key = str(home)
+    now = time.time()
+
+    if not force:
+        with _COMMAND_CACHE_LOCK:
+            if (_DISCOVER_COMMAND_DIRS_CACHE is not None
+                    and _DISCOVER_COMMAND_DIRS_CACHE_HOME == home_key
+                    and (now - _DISCOVER_COMMAND_DIRS_CACHE_TS) < _DISCOVER_COMMAND_DIRS_TTL):
+                return list(_DISCOVER_COMMAND_DIRS_CACHE)
+
+    return list(_COMMAND_FLIGHT.do(home_key, lambda: _scan_command_dirs_uncached(home, home_key)))
 
 
 def _scan_commands(commands_dirs):
@@ -1053,55 +1347,91 @@ def _scan_commands(commands_dirs):
     return commands
 
 
+_GLOBAL_CATS_BG_LOCK = threading.Lock()
+_GLOBAL_CATS_BG_IN_FLIGHT = False
+
+
 def _scan_global_categories():
     """Scan all skill dirs, classify unique skills, return distribution.
-    Cached for 5 minutes. Uses _discover_skill_dirs for full coverage.
+    Cached for 5 minutes with SWR stale-while-revalidate on disk snapshot.
     """
+    global _GLOBAL_CATS_BG_IN_FLIGHT
     cache_file = CACHE_DIR / "global-categories.json"
-    CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    # Check cache freshness
+    home_key = str(Path.home().resolve())
+
+    def _compute():
+        skill_dirs = _discover_skill_dirs()
+        seen = {}       # name -> description (first seen wins)
+
+        for tdir in skill_dirs:
+            if not _target_is_active(_classify_skill_dir_detail(tdir)):
+                continue
+            try:
+                entries = sorted(os.scandir(tdir), key=lambda e: e.name)
+            except (PermissionError, OSError):
+                continue
+            for entry in entries:
+                try:
+                    if not entry.is_dir():
+                        continue
+                    if not os.path.exists(os.path.join(entry.path, "SKILL.md")):
+                        continue
+                except OSError:
+                    continue
+                name = entry.name
+                if name not in seen:
+                    seen[name] = _read_skill_description(Path(entry.path))
+
+        cat_dist = {}
+        for name, desc in seen.items():
+            cat = _classify_skill(name, desc)
+            cat_dist[cat] = cat_dist.get(cat, 0) + 1
+
+        result = {
+            "unique_skills": len(seen),
+            "targets_scanned": len(skill_dirs),
+            "category_distribution": cat_dist,
+        }
+        to_cache = dict(result)
+        to_cache["_ts"] = time.time()
+        to_cache["_home"] = home_key
+        try:
+            atomic_write_json(cache_file, to_cache, fsync=False)
+        except Exception:
+            pass
+        return result
+
     if cache_file.exists():
         try:
             cached = json.loads(cache_file.read_text("utf-8"))
-            age = time.time() - cached.get("_ts", 0)
-            if age < 300:  # 5 min TTL
-                return {k: v for k, v in cached.items() if not k.startswith("_")}
+            cached_home = cached.get("_home")
+            if cached_home is None or cached_home == home_key:
+                age = time.time() - cached.get("_ts", 0)
+                payload = {k: v for k, v in cached.items() if not k.startswith("_")}
+                if age < 300:  # 5 min fresh TTL
+                    return payload
+                # Stale SWR: return immediately and refresh in background daemon thread
+                with _GLOBAL_CATS_BG_LOCK:
+                    if not _GLOBAL_CATS_BG_IN_FLIGHT:
+                        _GLOBAL_CATS_BG_IN_FLIGHT = True
+
+                        def _bg_worker():
+                            global _GLOBAL_CATS_BG_IN_FLIGHT
+                            try:
+                                _GLOBAL_CATS_FLIGHT.do(f"bg:{cache_file}", _compute)
+                            except Exception:
+                                pass
+                            finally:
+                                with _GLOBAL_CATS_BG_LOCK:
+                                    _GLOBAL_CATS_BG_IN_FLIGHT = False
+
+                        threading.Thread(
+                            target=_bg_worker,
+                            name="global-cats-swr-refresh",
+                            daemon=True,
+                        ).start()
+                return payload
         except Exception:
             pass
 
-    skill_dirs = _discover_skill_dirs()
-
-    seen = {}       # name -> description (first seen wins)
-
-    for tdir in skill_dirs:
-        # active-only: skip inventory/cache/catalog dirs (marketplace shelves,
-        # plugin caches, installed-disabled) so global stats reflect currently-
-        # available sources, not the full shelf inventory. Same truth table as
-        # the frontend sourceIsActive (static/app-core.js).
-        if not _target_is_active(_classify_skill_dir_detail(tdir)):
-            continue
-        for d in sorted(tdir.iterdir()):
-            if not d.is_dir():
-                continue
-            if not (d / "SKILL.md").exists():
-                continue
-            name = d.name
-            if name not in seen:
-                seen[name] = _read_skill_description(d)
-
-    # Classify all unique skills
-    cat_dist = {}
-    for name, desc in seen.items():
-        cat = _classify_skill(name, desc)
-        cat_dist[cat] = cat_dist.get(cat, 0) + 1
-
-    result = {
-        "unique_skills": len(seen),
-        "targets_scanned": len(skill_dirs),
-        "category_distribution": cat_dist,
-    }
-    # Save cache with timestamp
-    to_cache = dict(result)
-    to_cache["_ts"] = time.time()
-    cache_file.write_text(json.dumps(to_cache, ensure_ascii=False, indent=2), encoding="utf-8")
-    return result
+    return _GLOBAL_CATS_FLIGHT.do(str(cache_file), _compute)

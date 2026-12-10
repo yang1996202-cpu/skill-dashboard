@@ -46,6 +46,8 @@ def _parse_scalar(value: str) -> Any:
 
 def parse_frontmatter(content: str) -> tuple[dict[str, Any], str]:
     """Parse simple YAML frontmatter and return (metadata, body)."""
+    if content.startswith("\ufeff"):
+        content = content[1:]
     lines = content.splitlines()
     if not lines or lines[0].strip() != "---":
         return {}, content.strip()

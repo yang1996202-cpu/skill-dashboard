@@ -11,7 +11,12 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
+import time
 from pathlib import Path
+
+from .cache_store import atomic_write_json
+from .paths import CACHE_DIR
 
 try:
     import tomllib  # Python 3.11+ stdlib; <3.11 → Codex MCP 降级为空
@@ -19,12 +24,19 @@ except ModuleNotFoundError:
     tomllib = None
 
 
+_CODEX_STATE_LOCK = threading.Lock()
 _CODEX_PLUGIN_STATE = None
 _CODEX_PLUGIN_STATE_SIG = None
+_CLAUDE_STATE_LOCK = threading.Lock()
 _CLAUDE_PLUGIN_STATE = None
 _CLAUDE_PLUGIN_STATE_SIG = None
+_BUDDY_STATE_LOCK = threading.Lock()
 _BUDDY_STATE_CACHE: dict[str, dict] = {}
 _BUDDY_STATE_SIGS: dict[str, tuple] = {}
+_NPM_ROOT_LOCK = threading.Lock()
+_NPM_ROOT_CACHE: tuple[str, float] | None = None
+_NPM_ROOT_MEM_TTL = 3600  # 1 hour in-memory TTL
+_NPM_ROOT_DISK_TTL = 86400  # 24 hour disk TTL
 
 BUDDY_FAMILY_SPECS = (
     {
@@ -65,6 +77,10 @@ def _norm_path(value):
 
 def _path_relative_parts(path: Path, root: Path) -> tuple[str, ...]:
     try:
+        return path.relative_to(root).parts
+    except ValueError:
+        pass
+    try:
         return path.resolve().relative_to(root.resolve()).parts
     except Exception:
         return ()
@@ -85,9 +101,15 @@ def _count_skill_entries(path: Path) -> int:
         return 0
     total = 0
     try:
-        for child in path.iterdir():
-            if (child.is_dir() or child.is_symlink()) and (child / "SKILL.md").exists():
-                total += 1
+        with os.scandir(path) as it:
+            for child in it:
+                try:
+                    if (child.is_dir(follow_symlinks=False) or child.is_symlink()) and os.path.exists(
+                        os.path.join(child.path, "SKILL.md")
+                    ):
+                        total += 1
+                except OSError:
+                    continue
     except (PermissionError, OSError):
         pass
     return total
@@ -123,8 +145,9 @@ def load_claude_plugin_state(home: Path | None = None) -> dict:
         except OSError:
             sig.append((str(file_path), 0))
     sig = tuple(sig)
-    if _CLAUDE_PLUGIN_STATE is not None and _CLAUDE_PLUGIN_STATE_SIG == sig:
-        return _CLAUDE_PLUGIN_STATE
+    with _CLAUDE_STATE_LOCK:
+        if _CLAUDE_PLUGIN_STATE is not None and _CLAUDE_PLUGIN_STATE_SIG == sig:
+            return _CLAUDE_PLUGIN_STATE
 
     settings = _read_json_file(home / ".claude" / "settings.json", {})
     installed_file = _read_json_file(home / ".claude" / "plugins" / "installed_plugins.json", {})
@@ -155,14 +178,16 @@ def load_claude_plugin_state(home: Path | None = None) -> dict:
             if install_path:
                 installed_by_path.append(item)
 
-    _CLAUDE_PLUGIN_STATE = {
+    state = {
         "enabled": enabled,
         "installed": installed,
         "installed_by_path": installed_by_path,
         "marketplaces": marketplaces if isinstance(marketplaces, dict) else {},
     }
-    _CLAUDE_PLUGIN_STATE_SIG = sig
-    return _CLAUDE_PLUGIN_STATE
+    with _CLAUDE_STATE_LOCK:
+        _CLAUDE_PLUGIN_STATE = state
+        _CLAUDE_PLUGIN_STATE_SIG = sig
+        return _CLAUDE_PLUGIN_STATE
 
 
 def claude_plugin_context(dir_path) -> dict:
@@ -391,18 +416,21 @@ def load_codex_plugin_state(home: Path | None = None) -> dict:
         except OSError:
             sig.append((str(file_path), 0))
     sig = tuple(sig)
-    if _CODEX_PLUGIN_STATE is not None and _CODEX_PLUGIN_STATE_SIG == sig:
-        return _CODEX_PLUGIN_STATE
+    with _CODEX_STATE_LOCK:
+        if _CODEX_PLUGIN_STATE is not None and _CODEX_PLUGIN_STATE_SIG == sig:
+            return _CODEX_PLUGIN_STATE
 
     config_state = _parse_codex_config(config)
     connectors = _read_codex_app_tool_connectors(cache_dir)
-    _CODEX_PLUGIN_STATE = {
+    state = {
         "enabled_plugins": config_state["enabled_plugins"],
         "marketplaces": config_state["marketplaces"],
         "connectors": connectors,
     }
-    _CODEX_PLUGIN_STATE_SIG = sig
-    return _CODEX_PLUGIN_STATE
+    with _CODEX_STATE_LOCK:
+        _CODEX_PLUGIN_STATE = state
+        _CODEX_PLUGIN_STATE_SIG = sig
+        return _CODEX_PLUGIN_STATE
 
 
 def codex_plugin_context(dir_path) -> dict:
@@ -572,8 +600,9 @@ def load_buddy_family_state(dotdir: str, home: Path | None = None) -> dict:
         except OSError:
             sig.append((str(file_path), 0))
     sig = tuple(sig)
-    if dotdir in _BUDDY_STATE_CACHE and _BUDDY_STATE_SIGS.get(dotdir) == sig:
-        return _BUDDY_STATE_CACHE[dotdir]
+    with _BUDDY_STATE_LOCK:
+        if dotdir in _BUDDY_STATE_CACHE and _BUDDY_STATE_SIGS.get(dotdir) == sig:
+            return _BUDDY_STATE_CACHE[dotdir]
 
     enabled = set()
     connected = set()
@@ -594,8 +623,9 @@ def load_buddy_family_state(dotdir: str, home: Path | None = None) -> dict:
         "connected_connectors": connected,
         "disabled_connectors": disabled,
     }
-    _BUDDY_STATE_CACHE[dotdir] = state
-    _BUDDY_STATE_SIGS[dotdir] = sig
+    with _BUDDY_STATE_LOCK:
+        _BUDDY_STATE_CACHE[dotdir] = state
+        _BUDDY_STATE_SIGS[dotdir] = sig
     return state
 
 
@@ -1265,6 +1295,7 @@ def _project_mcp_sources(home):
     return sources
 
 
+_MCP_INVENTORY_LOCK = threading.Lock()
 _MCP_INVENTORY = None
 _MCP_INVENTORY_SIG = None
 
@@ -1296,8 +1327,9 @@ def load_mcp_inventory(home=None):
         except OSError:
             sig.append((str(p), 0))
     sig = tuple(sig)
-    if _MCP_INVENTORY is not None and _MCP_INVENTORY_SIG == sig:
-        return _MCP_INVENTORY
+    with _MCP_INVENTORY_LOCK:
+        if _MCP_INVENTORY is not None and _MCP_INVENTORY_SIG == sig:
+            return _MCP_INVENTORY
 
     blocks = []
     for agent, family, fn in (
@@ -1313,9 +1345,11 @@ def load_mcp_inventory(home=None):
         blocks.append({"agent": "项目级(.mcp.json)", "family": "project", "sources": proj_sources})
 
     total = sum(len(s["servers"]) for b in blocks for s in b["sources"])
-    _MCP_INVENTORY = {"agents": blocks, "totals": {"agents": len(blocks), "servers": total}}
-    _MCP_INVENTORY_SIG = sig
-    return _MCP_INVENTORY
+    inventory = {"agents": blocks, "totals": {"agents": len(blocks), "servers": total}}
+    with _MCP_INVENTORY_LOCK:
+        _MCP_INVENTORY = inventory
+        _MCP_INVENTORY_SIG = sig
+        return _MCP_INVENTORY
 
 
 # macOS app-embedded agents that install standard SKILL.md skills under
@@ -1383,13 +1417,65 @@ def known_host_app_skill_roots() -> list[Path]:
     return roots
 
 
+def _get_npm_global_root(*, force: bool = False) -> str:
+    """Return `npm root -g` with thread-safe in-memory + disk TTL cache.
+
+    Avoids spawning an `npm` subprocess (~200-400ms) on every cold discovery.
+    """
+    global _NPM_ROOT_CACHE
+    now = time.time()
+    cache_file = CACHE_DIR / "npm-root-g.json"
+    path_env = os.environ.get("PATH", "")
+
+    with _NPM_ROOT_LOCK:
+        if not force and _NPM_ROOT_CACHE is not None:
+            val, ts = _NPM_ROOT_CACHE
+            if (now - ts) < _NPM_ROOT_MEM_TTL:
+                return val
+
+        if not force and cache_file.is_file():
+            try:
+                disk = json.loads(cache_file.read_text("utf-8"))
+                if (isinstance(disk, dict)
+                        and disk.get("path_env") == path_env
+                        and (now - float(disk.get("ts", 0))) < _NPM_ROOT_DISK_TTL):
+                    val = str(disk.get("root", "") or "")
+                    _NPM_ROOT_CACHE = (val, now)
+                    return val
+            except Exception:
+                pass
+
+        gpath = ""
+        try:
+            import subprocess
+            result = subprocess.run(
+                ["npm", "root", "-g"],
+                capture_output=True, text=True, timeout=5,
+            )
+            if result.returncode == 0:
+                gpath = result.stdout.strip()
+        except (FileNotFoundError, OSError, Exception):
+            gpath = ""
+
+        _NPM_ROOT_CACHE = (gpath, now)
+        try:
+            atomic_write_json(
+                cache_file,
+                {"root": gpath, "ts": now, "path_env": path_env},
+                fsync=False,
+            )
+        except Exception:
+            pass
+        return gpath
+
+
 def _openclaw_bundled_skill_roots() -> list[Path]:
     """Discover OpenClaw npm-bundled skill roots.
 
     OpenClaw ships ~57 skills inside its npm package (node_modules/openclaw/skills).
     The package lives in npm-global prefix (commonly ~/.npm-global/lib/node_modules)
     or wherever the user installed it. We probe a few candidate locations and fall
-    back to `npm root -g`. Returns the discovered skills/ directory per package.
+    back to cached `npm root -g`. Returns the discovered skills/ directory per package.
     """
     roots: list[Path] = []
     seen: set[tuple] = set()
@@ -1409,28 +1495,19 @@ def _openclaw_bundled_skill_roots() -> list[Path]:
                     roots.append(cand)
         except OSError:
             continue
-    # Fallback: ask npm where its global root is, then append openclaw/skills.
-    try:
-        import subprocess
-        result = subprocess.run(
-            ["npm", "root", "-g"],
-            capture_output=True, text=True, timeout=5,
-        )
-        if result.returncode == 0:
-            gpath = result.stdout.strip()
-            if gpath:
-                bundled = Path(gpath) / "openclaw" / "skills"
-                try:
-                    if bundled.is_dir() and _count_skill_entries(bundled) > 0:
-                        st = bundled.stat()
-                        key = (st.st_dev, st.st_ino)
-                        if key not in seen:
-                            seen.add(key)
-                            roots.append(bundled)
-                except OSError:
-                    pass
-    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
-        pass
+    # Fallback: cached `npm root -g`, then append openclaw/skills.
+    gpath = _get_npm_global_root()
+    if gpath:
+        bundled = Path(gpath) / "openclaw" / "skills"
+        try:
+            if bundled.is_dir() and _count_skill_entries(bundled) > 0:
+                st = bundled.stat()
+                key = (st.st_dev, st.st_ino)
+                if key not in seen:
+                    seen.add(key)
+                    roots.append(bundled)
+        except OSError:
+            pass
     return roots
 
 
@@ -1518,5 +1595,21 @@ def plugin_context_for_dir(dir_path) -> dict:
     Each host adapter keeps its private parsing rules, but the returned shape is
     shared by the dashboard UI and cleanup governance code.
     """
-    return (claude_plugin_context(dir_path) or codex_plugin_context(dir_path)
-            or buddy_family_skill_context(dir_path) or copilot_agent_plugins_context(dir_path))
+    p_low = str(dir_path).replace("\\", "/").lower()
+    if ".claude/plugins" in p_low:
+        ctx = claude_plugin_context(dir_path)
+        if ctx:
+            return ctx
+    if "/.codex/" in p_low or p_low.endswith("/.codex"):
+        ctx = codex_plugin_context(dir_path)
+        if ctx:
+            return ctx
+    if "buddy" in p_low:
+        ctx = buddy_family_skill_context(dir_path)
+        if ctx:
+            return ctx
+    if "agent-plugins" in p_low:
+        ctx = copilot_agent_plugins_context(dir_path)
+        if ctx:
+            return ctx
+    return {}

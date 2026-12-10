@@ -6,13 +6,17 @@ _delete_skill 经 MRO 跨域调用)。经顶层 import,无循环依赖。
 """
 from __future__ import annotations
 
+import gzip
+import hashlib
 import json
 import os
 import shutil
+import threading
 import time
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs, unquote
 
+from skilldash.cache_store import SingleFlight, atomic_write_json, get_path_lock
 from skilldash.cleanup import (
     _duplicate_skill_execute_allowed,
     _is_cleanup_execute_allowed,
@@ -20,23 +24,171 @@ from skilldash.cleanup import (
     build_cleanup_plan,
 )
 from skilldash.discovery import _is_skill_entry
-from skilldash.paths import STATE_DIR
+from skilldash.paths import CACHE_DIR, STATE_DIR, read_history_entries
+
+_CLEANUP_CACHE_TTL = 180.0
+_CLEANUP_SNAPSHOT_SCHEMA = 1
+_CLEANUP_CACHE_LOCK = threading.Lock()
+_CLEANUP_CACHE_FLIGHT = SingleFlight()
+_CLEANUP_BG_LOCK = threading.Lock()
+_CLEANUP_BG_IN_FLIGHT: set[tuple] = set()
+# key -> (ts, raw_bytes, gz_bytes|None, etag)
+_CLEANUP_PLAN_CACHE: dict[tuple, tuple[float, bytes, bytes | None, str]] = {}
+
+
+def _cleanup_snapshot_path(scope: str) -> Path:
+    return CACHE_DIR / f"cleanup-plan-{scope}-snapshot.json"
+
+
+def _load_cleanup_disk_snapshot(current: str, scope: str) -> dict | None:
+    snap_path = _cleanup_snapshot_path(scope)
+    try:
+        if not snap_path.is_file():
+            return None
+        payload = json.loads(snap_path.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict):
+            return None
+        if payload.get("schema") != _CLEANUP_SNAPSHOT_SCHEMA:
+            return None
+        if payload.get("home") != str(Path.home().resolve()):
+            return None
+        if payload.get("current") != current or payload.get("scope") != scope:
+            return None
+        data = payload.get("data")
+        if not isinstance(data, dict):
+            return None
+        return data
+    except Exception:
+        return None
+
+
+def _save_cleanup_disk_snapshot(current: str, scope: str, data: dict) -> None:
+    snap_path = _cleanup_snapshot_path(scope)
+    payload = {
+        "schema": _CLEANUP_SNAPSHOT_SCHEMA,
+        "home": str(Path.home().resolve()),
+        "current": current,
+        "scope": scope,
+        "ts": time.time(),
+        "data": data,
+    }
+    try:
+        with get_path_lock(snap_path):
+            atomic_write_json(snap_path, payload, fsync=False)
+    except Exception:
+        pass
+
+
+def invalidate_cleanup_plan_cache() -> None:
+    """Invalidate cached /api/cleanup-plan and /api/cleanup-execution-plan payloads."""
+    with _CLEANUP_CACHE_LOCK:
+        _CLEANUP_PLAN_CACHE.clear()
+    for scope in ("daily", "deep"):
+        try:
+            _cleanup_snapshot_path(scope).unlink()
+        except FileNotFoundError:
+            pass
+        except Exception:
+            pass
+
+
+def _encode_cleanup_cached(data: dict) -> tuple[float, bytes, bytes | None, str]:
+    raw = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    gz = gzip.compress(raw, compresslevel=6) if len(raw) >= 512 else None
+    etag = f'"{hashlib.blake2b(raw, digest_size=8).hexdigest()}"'
+    return (time.time(), raw, gz, etag)
 
 
 class CleanupRoutes:
+
+    def _get_cached_cleanup_bytes(self, cache_key, force_refresh, compute_fn, *, snapshot_meta=None):
+        now = time.time()
+        if not force_refresh:
+            with _CLEANUP_CACHE_LOCK:
+                hit = _CLEANUP_PLAN_CACHE.get(cache_key)
+                if hit is not None and (now - hit[0]) < _CLEANUP_CACHE_TTL:
+                    return hit[1], hit[2], hit[3]
+
+            # Cold memory cache: try persisted SWR disk snapshot (<5ms) + background refresh
+            if snapshot_meta is not None:
+                cur_target, scope = snapshot_meta
+                snap_data = _load_cleanup_disk_snapshot(cur_target, scope)
+                if snap_data is not None:
+                    entry = _encode_cleanup_cached(snap_data)
+                    with _CLEANUP_CACHE_LOCK:
+                        existing = _CLEANUP_PLAN_CACHE.get(cache_key)
+                        if existing is None or (time.time() - existing[0]) >= _CLEANUP_CACHE_TTL:
+                            if len(_CLEANUP_PLAN_CACHE) >= 32:
+                                _CLEANUP_PLAN_CACHE.clear()
+                            _CLEANUP_PLAN_CACHE[cache_key] = entry
+                        else:
+                            entry = existing
+                    with _CLEANUP_BG_LOCK:
+                        if cache_key not in _CLEANUP_BG_IN_FLIGHT:
+                            _CLEANUP_BG_IN_FLIGHT.add(cache_key)
+
+                            def _bg_worker():
+                                try:
+                                    fresh_data = _CLEANUP_CACHE_FLIGHT.do(("bg", cache_key), compute_fn)
+                                    fresh_entry = _encode_cleanup_cached(fresh_data)
+                                    with _CLEANUP_CACHE_LOCK:
+                                        _CLEANUP_PLAN_CACHE[cache_key] = fresh_entry
+                                    _save_cleanup_disk_snapshot(cur_target, scope, fresh_data)
+                                except Exception:
+                                    pass
+                                finally:
+                                    with _CLEANUP_BG_LOCK:
+                                        _CLEANUP_BG_IN_FLIGHT.discard(cache_key)
+
+                            threading.Thread(
+                                target=_bg_worker,
+                                name=f"cleanup-swr-{scope}",
+                                daemon=True,
+                            ).start()
+                    return entry[1], entry[2], entry[3]
+
+        def _build():
+            if not force_refresh:
+                with _CLEANUP_CACHE_LOCK:
+                    hit = _CLEANUP_PLAN_CACHE.get(cache_key)
+                    if hit is not None and (time.time() - hit[0]) < _CLEANUP_CACHE_TTL:
+                        return hit
+            data = compute_fn()
+            entry = _encode_cleanup_cached(data)
+            with _CLEANUP_CACHE_LOCK:
+                if len(_CLEANUP_PLAN_CACHE) >= 32:
+                    _CLEANUP_PLAN_CACHE.clear()
+                _CLEANUP_PLAN_CACHE[cache_key] = entry
+            if snapshot_meta is not None:
+                _save_cleanup_disk_snapshot(snapshot_meta[0], snapshot_meta[1], data)
+            return entry
+
+        flight_key = ("refresh", cache_key) if force_refresh else cache_key
+        entry = _CLEANUP_CACHE_FLIGHT.do(flight_key, _build)
+        return entry[1], entry[2], entry[3]
 
     def _cleanup_plan(self):
         """Return a conservative dry-run cleanup plan for discovered skill dirs.
 
         支持 ?dir=<path> 多个 query 参数限定目录范围(透传 restrict_dirs);
         不带 ?dir 时维持原全量行为。scope 仍走 daily/deep 二档。
+        结果走线程安全 TTL + SingleFlight + 预序列化 bytes + 磁盘 SWR 缓存。
         """
         query = parse_qs(urlparse(self.path).query)
         scope = query.get("scope", ["daily"])[0]
         if scope not in ("daily", "deep"):
             scope = "daily"
+        force_refresh = query.get("refresh", ["0"])[0].lower() in ("1", "true", "yes")
         restrict_dirs = [d for d in query.get("dir", []) if d]
-        self._json_response(build_cleanup_plan(self._current_target(), scope, restrict_dirs=restrict_dirs or None))
+        current = self._current_target()
+        cache_key = ("plan", current, scope, tuple(restrict_dirs))
+        raw, gz, etag = self._get_cached_cleanup_bytes(
+            cache_key,
+            force_refresh,
+            lambda: build_cleanup_plan(current, scope, restrict_dirs=restrict_dirs or None),
+            snapshot_meta=(current, scope) if not restrict_dirs else None,
+        )
+        self._json_bytes_response(raw, gzip_bytes=gz, etag=etag)
 
     def _cleanup_execution_plan(self):
         """Return executable-shaped cleanup actions without applying them.
@@ -50,8 +202,16 @@ class CleanupRoutes:
             scope = "daily"
         if strategy not in ("conservative", "declutter"):
             strategy = "conservative"
+        force_refresh = query.get("refresh", ["0"])[0].lower() in ("1", "true", "yes")
         restrict_dirs = [d for d in query.get("dir", []) if d]
-        self._json_response(build_cleanup_execution_plan(self._current_target(), scope, strategy, restrict_dirs=restrict_dirs or None))
+        current = self._current_target()
+        cache_key = ("exec", current, scope, strategy, tuple(restrict_dirs))
+        raw, gz, etag = self._get_cached_cleanup_bytes(
+            cache_key,
+            force_refresh,
+            lambda: build_cleanup_execution_plan(current, scope, strategy, restrict_dirs=restrict_dirs or None),
+        )
+        self._json_bytes_response(raw, gzip_bytes=gz, etag=etag)
 
     def _cleanup_execute(self):
         """Execute selected cleanup candidate actions. Skills collected from the
@@ -150,6 +310,9 @@ class CleanupRoutes:
                 fail += len(all_skill_dirs)
                 details.append({"status": "failed", "reason": str(e)})
 
+        if ok > 0:
+            invalidate_cleanup_plan_cache()
+
         self._json_response({
             "ok": True,
             "moved": ok,
@@ -216,42 +379,30 @@ class CleanupRoutes:
         self._json_response({"items": items, "count": len(items)})
 
     def _trash_stats(self):
-        """Aggregate deletion stats from full history.jsonl (not truncated by /api/history)."""
+        """Aggregate deletion stats from full history.jsonl (cached by mtime+size)."""
         hist_file = STATE_DIR / "history.jsonl"
         deleted_total = 0      # move_to_trash count: ever moved into trash
         permanent_total = 0    # empty_trash + delete count: permanently gone
         empty_count = 0
         move_ops = 0
         last_delete_ts = ""
-        if hist_file.is_file():
-            try:
-                with open(hist_file, "r", encoding="utf-8") as f:
-                    for line in f:
-                        line = line.strip()
-                        if not line:
-                            continue
-                        try:
-                            rec = json.loads(line)
-                        except Exception:
-                            continue
-                        op = rec.get("op", "")
-                        cnt = rec.get("count", 0) or 0
-                        if op == "move_to_trash":
-                            deleted_total += cnt
-                            move_ops += 1
-                        elif op == "empty_trash":
-                            permanent_total += cnt
-                            empty_count += 1
-                            ts = rec.get("ts", "")
-                            if ts:
-                                last_delete_ts = ts
-                        elif op == "delete":
-                            permanent_total += cnt
-                            ts = rec.get("ts", "")
-                            if ts:
-                                last_delete_ts = ts
-            except Exception:
-                pass
+        for rec in read_history_entries(hist_file):
+            op = rec.get("op", "")
+            cnt = rec.get("count", 0) or 0
+            if op == "move_to_trash":
+                deleted_total += cnt
+                move_ops += 1
+            elif op == "empty_trash":
+                permanent_total += cnt
+                empty_count += 1
+                ts = rec.get("ts", "")
+                if ts:
+                    last_delete_ts = ts
+            elif op == "delete":
+                permanent_total += cnt
+                ts = rec.get("ts", "")
+                if ts:
+                    last_delete_ts = ts
         self._json_response({
             "deleted_total": deleted_total,
             "permanent_total": permanent_total,
@@ -425,13 +576,13 @@ class CleanupRoutes:
                 "payload": skill_dir.name,
                 "link_target": os.readlink(payload) if payload.is_symlink() else "",
             }
-            (dest / ".trash-meta.json").write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+            atomic_write_json(dest / ".trash-meta.json", meta)
             self._invalidate_runtime_caches()
             return dest
         shutil.move(str(skill_dir), str(dest))
         # Save metadata for restore
         meta = {"original_path": str(skill_dir), "trashed_at": ts, "name": skill_dir.name, "kind": "skill"}
-        (dest / ".trash-meta.json").write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+        atomic_write_json(dest / ".trash-meta.json", meta)
         self._invalidate_runtime_caches()
         return dest
 
@@ -487,6 +638,6 @@ class CleanupRoutes:
             "kind": "package", "name": pkg_name, "trashed_at": ts,
             "source_op": source_op, "skills": skills_meta, "failed": failed,
         }
-        (dest / ".trash-meta.json").write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+        atomic_write_json(dest / ".trash-meta.json", meta)
         self._invalidate_runtime_caches()
         return dest, len(skills_meta), failed

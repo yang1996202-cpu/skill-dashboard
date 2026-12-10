@@ -63,8 +63,14 @@ let globalOverlap=null;
 let deletedStats=null;
 let _targetsCache=null;
 let _targetsCacheTs=0;
-function invalidateTargetsCache(){_targetsCache=null;_targetsCacheTs=0;}
+let _targetsInFlight=null;
+function invalidateTargetsCache(){_targetsCache=null;_targetsCacheTs=0;_targetsInFlight=null;}
 const TARGETS_CACHE_TTL=3*60*1000; // 3 minutes, matching backend TTL
+const SCAN_SCHEMA_VERSION=5; // MUST stay synced with backend skilldash/routes/scan.py
+const SWR_CACHE_KEY='sd-swr-boot-v1';
+const SWR_MAX_AGE_MS=24*60*60*1000;
+let _swrSnapshot={};
+let _swrSaveTimer=null;
 let scanResult=null; // cached scan results from /api/scan-run
 let cleanupPlan=null; // dry-run governance plan from /api/cleanup-plan
 let executionPlan=null; // executable-shaped preview; does not run actions
@@ -266,30 +272,171 @@ function formatHostProfileSummary(profile){
   return parts.join(' · ');
 }
 
+function hydrateTargetsPayload(data){
+  if(!data||typeof data!=='object')return data;
+  const ts=Array.isArray(data.targets)?data.targets:(Array.isArray(data)?data:[]);
+  const groups=Array.isArray(data.groups)?data.groups:[];
+  for(const g of groups){
+    if(!Array.isArray(g.dirs)){
+      g.dirs=Array.isArray(g.dir_indices)?g.dir_indices.map(i=>ts[i]).filter(Boolean):[];
+    }
+  }
+  return Array.isArray(data)?{targets:ts,groups:[]}:{...data,targets:ts,groups};
+}
+
+function dehydrateTargetsForSwr(data){
+  if(!data||!Array.isArray(data.targets))return null;
+  const indexByPath=new Map();
+  data.targets.forEach((t,i)=>{if(t&&t.path)indexByPath.set(t.path,i)});
+  const groups=(data.groups||[]).map(g=>{
+    const copy={...g};
+    if(!Array.isArray(copy.dir_indices)&&Array.isArray(copy.dirs)){
+      copy.dir_indices=copy.dirs.map(d=>indexByPath.get(d?.path)).filter(i=>i!==undefined);
+    }
+    delete copy.dirs;
+    return copy;
+  });
+  return {compact:true,targets:data.targets,groups};
+}
+
+function _flushSwrSnapshot(){
+  _swrSaveTimer=null;
+  if(typeof localStorage==='undefined')return;
+  const payload={schema:SCAN_SCHEMA_VERSION,ts:Date.now(),..._swrSnapshot};
+  try{
+    localStorage.setItem(SWR_CACHE_KEY,JSON.stringify(payload));
+  }catch(e){
+    // Quota exceeded: retry without targets so fastScan/globalStats/govStats still persist
+    try{
+      const slim={...payload};
+      delete slim.targets;
+      localStorage.setItem(SWR_CACHE_KEY,JSON.stringify(slim));
+    }catch(_){}
+  }
+}
+
+function saveSwrSnapshot(partial){
+  if(!partial||typeof partial!=='object')return;
+  if(partial.targets){
+    const compact=dehydrateTargetsForSwr(partial.targets);
+    if(compact)_swrSnapshot.targets=compact;
+  }
+  if(partial.fastScan)_swrSnapshot.fastScan=partial.fastScan;
+  if(partial.globalStats)_swrSnapshot.globalStats=partial.globalStats;
+  if(partial.govStats)_swrSnapshot.govStats=partial.govStats;
+  if(_swrSaveTimer)return;
+  _swrSaveTimer=setTimeout(_flushSwrSnapshot,80);
+}
+
+function _applyFastScanData(sr){
+  scan=sr;skills=sr?.installed||[];
+  const sanitize=typeof safeDesc==='function'?safeDesc:(d=>String(d||''));
+  skills.forEach(s=>{if(s.description)s.description=sanitize(s.description)});
+  loadCategoryOverrides();
+  skills.forEach(s=>{
+    if(categoryOverrides[s.name]){s.category=categoryOverrides[s.name];s.categorySource='user'}
+    else if(!s.category||s.category===''||!CAT_NAMES[s.category]){
+      s.category=classifySkillJS(s.name,s.description);s.categorySource='keyword'
+    }else{s.categorySource='frontmatter'}
+  });
+}
+
+function hydrateSwrCache(){
+  if(typeof localStorage==='undefined')return false;
+  try{
+    const raw=localStorage.getItem(SWR_CACHE_KEY);
+    if(!raw)return false;
+    const snap=JSON.parse(raw);
+    if(!snap||snap.schema!==SCAN_SCHEMA_VERSION)return false;
+    if(!snap.ts||(Date.now()-snap.ts)>SWR_MAX_AGE_MS)return false;
+    let hydrated=false;
+    if(snap.fastScan){
+      _applyFastScanData(snap.fastScan);
+      _swrSnapshot.fastScan=snap.fastScan;
+      hydrated=true;
+    }
+    if(snap.globalStats){
+      globalStats=snap.globalStats;
+      _swrSnapshot.globalStats=snap.globalStats;
+      hydrated=true;
+    }
+    if(snap.govStats){
+      govStats=snap.govStats;
+      _swrSnapshot.govStats=snap.govStats;
+      hydrated=true;
+    }
+    if(snap.targets&&typeof targets!=='undefined'&&typeof targetGroups!=='undefined'){
+      const td=hydrateTargetsPayload(snap.targets);
+      targets=td.targets||[];
+      targetGroups=td.groups||[];
+      _swrSnapshot.targets=snap.targets;
+      if(scan&&!scan.sources?.length&&targets.length){
+        scan.sources=targets.map(t=>({name:t.name,display_name:t.name,path:t.rel||t.path,count:t.count}));
+      }
+      if(typeof applyTargetsSummaryToSidebar==='function')applyTargetsSummaryToSidebar();
+      hydrated=true;
+    }
+    if(hydrated){
+      render({skipTargetFetch:true});
+    }
+    return hydrated;
+  }catch(e){
+    return false;
+  }
+}
+
+let _dashRenderQueued=false;
+let _dashRenderCats=false;
+function scheduleDashboardRender(opts={}){
+  if(opts.categories)_dashRenderCats=true;
+  if(_dashRenderQueued)return;
+  _dashRenderQueued=true;
+  const flush=()=>{
+    _dashRenderQueued=false;
+    const doCats=_dashRenderCats;
+    _dashRenderCats=false;
+    renderStats();
+    renderWorkbench();
+    if(doCats)renderCategories();
+  };
+  if(typeof requestAnimationFrame==='function')requestAnimationFrame(flush);
+  else Promise.resolve().then(flush);
+}
+
 async function fetchTargets(force=false){
   const now=Date.now();
   if(!force&&_targetsCache&&(now-_targetsCacheTs)<TARGETS_CACHE_TTL){
     return _targetsCache;
   }
-  try{
-    const data=await fetch('/api/targets'+(force?'?refresh=1':'')).then(r=>r.json());
-    _targetsCache=data;
-    _targetsCacheTs=now;
-    return data;
-  }catch(e){
-    return _targetsCache;
+  if(!force&&_targetsInFlight){
+    return _targetsInFlight;
   }
+  const req=fetch('/api/targets'+(force?'?refresh=1':''))
+    .then(r=>r.json())
+    .then(raw=>{
+      const data=hydrateTargetsPayload(raw);
+      _targetsCache=data;
+      _targetsCacheTs=Date.now();
+      saveSwrSnapshot({targets:data});
+      return data;
+    })
+    .catch(()=>_targetsCache)
+    .finally(()=>{
+      if(_targetsInFlight===req)_targetsInFlight=null;
+    });
+  _targetsInFlight=req;
+  return req;
 }
 
 async function loadCachedScanResult(){
   const r=await fetch('/api/scan-result').then(r=>r.json()).catch(()=>null);
   if(r&&!r.error&&r.scanned_at){
-    if(r.scan_schema_version!==4){
+    if(r.scan_schema_version!==SCAN_SCHEMA_VERSION){
       scanResult=null;
       health=null;
       globalOverlap=null;
-      renderIssues();
-      renderStats();renderWorkbench();
+      if(typeof renderIssues==='function')renderIssues();
+      scheduleDashboardRender();
       updateDiagBadges();
       return;
     }
@@ -308,64 +455,59 @@ async function loadCachedScanResult(){
       duplicates_identical:r.duplicates_identical||[],
       total_identical:(r.duplicates_identical||[]).length,
     };
-    renderIssues();
-    renderStats();renderWorkbench();
+    if(typeof renderIssues==='function')renderIssues();
+    scheduleDashboardRender();
     updateDiagBadges();
   }
 }
 async function loadData(){
-  // Layer 0: fast-scan (instant skill list + classification)
-  const sr=await fetch('/api/fast-scan').then(r=>r.json()).catch(()=>null);
-  scan=sr;skills=sr?.installed||[];
-  // Sanitize descriptions to prevent template literal injection
-  skills.forEach(s=>{if(s.description)s.description=safeDesc(s.description)});
-  loadCategoryOverrides();
-  skills.forEach(s=>{
-    if(categoryOverrides[s.name]){s.category=categoryOverrides[s.name];s.categorySource='user'}
-    else if(!s.category||s.category===''||!CAT_NAMES[s.category]){
-      s.category=classifySkillJS(s.name,s.description);s.categorySource='keyword'
-    }else{s.categorySource='frontmatter'}
-  });
-  render();
-  // Load global category stats (cached, fast on repeat)
-  fetch('/api/global-stats').then(r=>r.json()).catch(()=>null).then(gs=>{
-    if(gs){globalStats=gs;renderStats();renderWorkbench();renderCategories()}
-  });
-  // Load global overlap data (cross-directory duplicates)
-  // Removed: now user-triggered via scan panel
-  // Fallback: load targets as sources (directory list)
-  if(!scan?.sources?.length){
-    try{
-      const td=await fetchTargets();
-      const ts=td.targets||td;
-      if(ts?.length){
-        targets=ts;targetGroups=td.groups||[];
-        scan.sources=ts.map(t=>({name:t.name,display_name:t.name,path:t.rel||t.path,count:t.count}));
-        if($('view-sources').classList.contains('active')){
-          renderSources();
-          updateTargetSelector(false,'full');
-        }else{
-          updateTargetSelector(false,'sidebar');
-        }
-        renderStats();renderWorkbench();
+  // Instant repeat boot: paint last active snapshot from localStorage (<10ms) while revalidating
+  if(!scan)hydrateSwrCache();
+
+  // Launch boot requests in parallel (no serial await on fast-scan, no duplicate /api/targets)
+  const fastScanP=fetch('/api/fast-scan').then(r=>r.json()).catch(()=>null).then(sr=>{
+    if(sr){
+      _applyFastScanData(sr);
+      saveSwrSnapshot({fastScan:sr});
+      if(!scan.sources?.length&&typeof targets!=='undefined'&&targets.length){
+        scan.sources=targets.map(t=>({name:t.name,display_name:t.name,path:t.rel||t.path,count:t.count}));
       }
-    }catch(e){}
-  }
-  // Load cached scan results (if user previously ran a scan)
+      render({skipTargetFetch:true});
+    }
+    return sr;
+  });
+
+  const targetsP=fetchTargets().then(td=>{
+    const ts=td?.targets||(Array.isArray(td)?td:[]);
+    if(ts?.length){
+      targets=ts;targetGroups=td.groups||[];
+      if(scan&&!scan.sources?.length){
+        scan.sources=ts.map(t=>({name:t.name,display_name:t.name,path:t.rel||t.path,count:t.count}));
+      }
+      const onSources=$('view-sources')?.classList.contains('active');
+      if(typeof applyTargetsSummaryToSidebar==='function')applyTargetsSummaryToSidebar();
+      if(onSources&&typeof renderSources==='function')renderSources();
+      scheduleDashboardRender({categories:true});
+    }
+    return td;
+  }).catch(()=>null);
+
+  fetch('/api/global-stats').then(r=>r.json()).catch(()=>null).then(gs=>{
+    if(gs){globalStats=gs;saveSwrSnapshot({globalStats:gs});scheduleDashboardRender({categories:true})}
+  });
   loadCachedScanResult();
-  loadTrash();
-  fetch('/api/trash/stats').then(r=>r.json()).catch(()=>null).then(d=>{if(d){deletedStats=d;renderStats();}});
-  // Load installed plugins
+  if(typeof loadTrash==='function')loadTrash();
+  fetch('/api/trash/stats').then(r=>r.json()).catch(()=>null).then(d=>{if(d){deletedStats=d;scheduleDashboardRender();}});
   fetch('/api/installed-plugins').then(r=>r.json()).catch(()=>null).then(d=>{
-    if(d){installedPlugins=d.plugins||[];enabledPlugins=d.enabled||[];knownMarketplaces=d.marketplaces||[];renderStats();renderWorkbench();}
+    if(d){installedPlugins=d.plugins||[];enabledPlugins=d.enabled||[];knownMarketplaces=d.marketplaces||[];scheduleDashboardRender();}
   });
   fetch('/api/mcp-inventory').then(r=>r.json()).catch(()=>null).then(d=>{
-    if(d){mcpInventory=d;renderStats();renderWorkbench();if(typeof renderSources==='function')renderSources();}
+    if(d){mcpInventory=d;scheduleDashboardRender();if($('view-sources')?.classList.contains('active')&&typeof renderSources==='function')renderSources();}
   });
-  // Load operation stats (skill install/update/delete counts)
-  fetch('/api/operation-stats').then(r=>r.json()).catch(()=>null).then(d=>{if(d){opStats=d;renderStats();}});
-  // Load governance stats (治理成效:按 reason 的清理量 + 各动作累计,仪表盘「治理成果」组用)
-  fetch('/api/governance-stats').then(r=>r.json()).catch(()=>null).then(d=>{if(d){govStats=d;renderStats();}});
+  fetch('/api/operation-stats').then(r=>r.json()).catch(()=>null).then(d=>{if(d){opStats=d;scheduleDashboardRender();}});
+  fetch('/api/governance-stats').then(r=>r.json()).catch(()=>null).then(d=>{if(d){govStats=d;saveSwrSnapshot({govStats:d});scheduleDashboardRender();}});
+
+  await Promise.all([fastScanP,targetsP]);
 }
 
 // JS-side keyword classification (mirrors nlp.sh taxonomy)
@@ -395,17 +537,22 @@ function classifySkillJS(name,desc){
   return bestScore>0?best:'other';
 }
 
-function render(){
+function render(opts={}){
   renderTarget();renderStats();renderWorkbench();renderCategories();
-  renderIssues();renderSkillsList();
+  if(typeof renderIssues==='function')renderIssues();
+  renderSkillsList();
   const onSources=$('view-sources')?.classList.contains('active');
-  if(onSources){
+  if(!opts.skipTargetFetch){
+    if(onSources){
+      if(typeof renderSources==='function')renderSources();
+      if(typeof updateTargetSelector==='function')updateTargetSelector(false,'full');
+    }else if(typeof updateTargetSelector==='function'){
+      updateTargetSelector(false,'sidebar');
+    }
+  }else if(onSources&&typeof renderSources==='function'){
     renderSources();
-    updateTargetSelector(false,'full');
-  }else{
-    updateTargetSelector(false,'sidebar');
   }
-  $('badge-skills').textContent=skills.length;
+  const bs=$('badge-skills');if(bs)bs.textContent=skills.length;
   // badge-sources is maintained by updateTargetSelector / loadData targets fetch
   updateDiagBadges();
 }

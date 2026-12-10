@@ -16,12 +16,14 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
 
+from .cache_store import MtimeFileCache, atomic_write_json
 from .content_hash import _hash_key, _load_content_hashes, record_content_hash
 from .paths import BASE_DIR, UPSTREAM_HASH_CACHE_FILE
 
@@ -123,28 +125,99 @@ def read_source_metadata(skill_dir):
     return result
 
 
+_VERCEL_LOCK_CACHE = MtimeFileCache()
+
+
+def _load_vercel_lock_skills(lock_path: Path) -> dict:
+    try:
+        lock = json.loads(lock_path.read_text(encoding="utf-8"))
+        skills = lock.get("skills", {}) if isinstance(lock, dict) else {}
+        return skills if isinstance(skills, dict) else {}
+    except Exception:
+        return {}
+
+
 def read_vercel_skill_lock(skill_dir):
     """Read Vercel `skills` CLI lock file and return the entry for this skill.
 
     Vercel skills CLI (`npx skills add`) stores source metadata in
-    ~/.agents/.skill-lock.json. Each entry tracks the GitHub source, ref,
-    skill path, and the Git tree SHA of the installed skill folder.
+    ~/.agents/.skill-lock.json. Cached by (mtime_ns, size) so scanning hundreds
+    of skills parses the lock file at most once.
     """
     try:
         lock_path = Path.home() / ".agents" / ".skill-lock.json"
-        if not lock_path.exists():
+        skills = _VERCEL_LOCK_CACHE.get(lock_path, _load_vercel_lock_skills, default=None)
+        if not skills:
             return None
-        lock = json.loads(lock_path.read_text(encoding="utf-8"))
-        skills = lock.get("skills", {})
         skill_name = Path(skill_dir).resolve().name
         entry = skills.get(skill_name)
-        if not entry:
+        if not isinstance(entry, dict):
             return None
         if entry.get("sourceType") != "github" or not entry.get("source"):
             return None
         return entry
     except Exception:
         return None
+
+
+def _resolve_git_config_path(skill_dir: Path | str) -> Path | None:
+    """Locate the git config file for a repo, worktree, or submodule without spawning git."""
+    base = Path(skill_dir)
+    git_entry = base / ".git"
+    if git_entry.is_dir():
+        cfg = git_entry / "config"
+        return cfg if cfg.is_file() else None
+    if git_entry.is_file():
+        try:
+            first_line = git_entry.read_text(encoding="utf-8", errors="ignore").splitlines()[0].strip()
+            if first_line.lower().startswith("gitdir:"):
+                raw_target = first_line.split(":", 1)[1].strip()
+                target = Path(raw_target)
+                if not target.is_absolute():
+                    target = (base / target).resolve()
+                # Worktrees store config in commondir if present, otherwise in gitdir itself.
+                cfg = target / "config"
+                if cfg.is_file():
+                    return cfg
+                commondir_file = target / "commondir"
+                if commondir_file.is_file():
+                    rel_common = commondir_file.read_text(encoding="utf-8", errors="ignore").strip()
+                    common = Path(rel_common)
+                    if not common.is_absolute():
+                        common = (target / common).resolve()
+                    cfg = common / "config"
+                    if cfg.is_file():
+                        return cfg
+        except Exception:
+            return None
+    return None
+
+
+def _read_git_origin_url(skill_dir: Path | str) -> str:
+    """Read `[remote \"origin\"] url = ...` directly from `.git/config` (zero subprocesses)."""
+    cfg = _resolve_git_config_path(skill_dir)
+    if cfg is None:
+        return ""
+    try:
+        in_origin = False
+        for raw_line in cfg.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith(("#", ";")):
+                continue
+            if line.startswith("["):
+                # Match [remote "origin"] (case-insensitive section keyword, exact remote name)
+                m = re.match(r'^\[\s*remote\s+"([^"]+)"\s*\]$', line, re.IGNORECASE)
+                in_origin = bool(m and m.group(1) == "origin")
+                continue
+            if in_origin and "=" in line:
+                key, val = line.split("=", 1)
+                if key.strip().lower() == "url":
+                    # Strip inline comments if preceded by whitespace, and surrounding quotes
+                    val = re.split(r"\s+[#;]", val, maxsplit=1)[0].strip().strip('"').strip("'")
+                    return val
+    except Exception:
+        return ""
+    return ""
 
 
 def _normalize_skill_path_for_tree(skill_path):
@@ -460,7 +533,8 @@ def check_upstream_status(skill_dir):
         # 读 content_hash 存档判断"内容是否变了"
         stored = _load_content_hashes()
         stored_hash = (stored.get(key) or {}).get("hash", "")
-        cached = _upstream_hash_cache.get(key)
+        with _UPSTREAM_HASH_LOCK:
+            cached = _upstream_hash_cache.get(key)
         now = time.time()
         if (current_hash and stored_hash == current_hash
                 and cached and (now - cached[0]) < _upstream_hash_cache_ttl
@@ -473,13 +547,15 @@ def check_upstream_status(skill_dir):
         result = _normalize_upstream_result(_check_upstream_status_raw(skill_dir))
         if (current_hash and stored_hash == current_hash
                 and result.get("status") != "unknown"):
-            _upstream_hash_cache[key] = (now, result)
+            with _UPSTREAM_HASH_LOCK:
+                _upstream_hash_cache[key] = (now, result)
             _save_upstream_hash_cache()
         elif cached and cached[1].get("status") == "unknown":
             # 查询失败通常是网络、权限或上游路径的临时问题。不能像已确认的
             # current/outdated 一样缓存 24h，否则用户修好 Token 或网络后仍会
             # 一直看到旧失败，除非手工清缓存。
-            _upstream_hash_cache.pop(key, None)
+            with _UPSTREAM_HASH_LOCK:
+                _upstream_hash_cache.pop(key, None)
             _save_upstream_hash_cache()
         return result
     return _normalize_upstream_result(_check_upstream_status_raw(skill_dir))
@@ -715,26 +791,18 @@ def detect_source_local(skill_dir):
                 "subdir": meta.get("SKILL_SOURCE_SUBDIR", ""),
             }
 
-    # 2) .git/origin remote(本地 git 命令,不发网络)
-    git_dir = Path(skill_dir) / ".git"
-    if git_dir.exists():
-        try:
-            r = subprocess.run(
-                ["git", "-C", str(skill_dir), "remote", "get-url", "origin"],
-                capture_output=True, text=True, timeout=5,
-            )
-            if r.returncode == 0:
-                parsed = parse_github_url(r.stdout.strip())
-                if parsed:
-                    owner, repo, ref, subdir, _clean = parsed
-                    return {
-                        "source": "git-remote",
-                        "repo": f"{owner}/{repo}",
-                        "ref": ref,
-                        "subdir": subdir,
-                    }
-        except Exception:
-            pass
+    # 2) .git/config origin remote(纯本地文件读取,零 subprocess)
+    origin_url = _read_git_origin_url(skill_dir)
+    if origin_url:
+        parsed = parse_github_url(origin_url)
+        if parsed:
+            owner, repo, ref, subdir, _clean = parsed
+            return {
+                "source": "git-remote",
+                "repo": f"{owner}/{repo}",
+                "ref": ref,
+                "subdir": subdir,
+            }
 
     # 3) vercel-lock(.skill-lock.json,由 npx skills add 写)
     vercel = read_vercel_skill_lock(skill_dir)
@@ -850,6 +918,7 @@ def _build_owner_aggregations(skill_entries):
 
 
 # ── GitHub API helpers with rate-limit protection ──
+_GITHUB_CACHE_LOCK = threading.Lock()
 _github_cache = {}  # (url,) -> (timestamp, result)
 _github_request_errors = {}  # url -> last user-facing failure reason
 _github_cache_ttl = 300  # 5 minutes
@@ -859,6 +928,7 @@ _github_rate_limit_reset = 0  # timestamp when rate limit resets; 0 means not li
 # 24h 内跳过重复 GitHub 查询。key 用 _hash_key(skill_dir) 保证跨 agent 不串。
 # value: (checked_at_ts, last_result_dict)
 # 落盘到 UPSTREAM_HASH_CACHE_FILE,server 重启不丢(用户可接受 24h 内不重查 API)。
+_UPSTREAM_HASH_LOCK = threading.Lock()
 _upstream_hash_cache = {}
 _upstream_hash_cache_ttl = 86400  # 24h
 
@@ -879,19 +949,17 @@ def _load_upstream_hash_cache():
 def _save_upstream_hash_cache():
     """原子落盘 upstream hash 缓存。"""
     try:
-        UPSTREAM_HASH_CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
-        tmp = UPSTREAM_HASH_CACHE_FILE.with_suffix(".tmp")
-        tmp.write_text(json.dumps(
-            {k: [v[0], v[1]] for k, v in _upstream_hash_cache.items()},
-            ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp.replace(UPSTREAM_HASH_CACHE_FILE)
+        with _UPSTREAM_HASH_LOCK:
+            snapshot = {k: [v[0], v[1]] for k, v in _upstream_hash_cache.items()}
+        atomic_write_json(UPSTREAM_HASH_CACHE_FILE, snapshot, indent=2, fsync=False)
     except Exception:
         pass
 
 
 def clear_upstream_hash_cache():
     """清空 upstream hash 缓存(内存 + 盘)。强制下次检测走真实 GitHub API。"""
-    _upstream_hash_cache.clear()
+    with _UPSTREAM_HASH_LOCK:
+        _upstream_hash_cache.clear()
     try:
         UPSTREAM_HASH_CACHE_FILE.unlink(missing_ok=True)
     except Exception:
@@ -906,9 +974,10 @@ def invalidate_upstream_hash_cache(skill_dir):
     can reuse the pre-update `outdated` result for 24 hours.
     """
     key = _hash_key(skill_dir)
-    if key not in _upstream_hash_cache:
-        return False
-    del _upstream_hash_cache[key]
+    with _UPSTREAM_HASH_LOCK:
+        if key not in _upstream_hash_cache:
+            return False
+        del _upstream_hash_cache[key]
     _save_upstream_hash_cache()
     return True
 
@@ -923,7 +992,8 @@ def get_github_rate_limit():
     返回 {"limited": bool, "reset_ts": int, "reset_in_sec": int, "token_configured": bool}。
     token_configured 来自 GITHUB_TOKEN 是否非空(决定 60 vs 5000 额度)。
     """
-    reset_ts = _github_rate_limit_reset
+    with _GITHUB_CACHE_LOCK:
+        reset_ts = _github_rate_limit_reset
     now = time.time()
     if reset_ts == 0 or now >= reset_ts:
         return {"limited": False, "reset_ts": 0, "reset_in_sec": 0,
@@ -936,12 +1006,13 @@ def get_github_rate_limit():
 def _github_rate_limited_now():
     """Return True if we are currently inside a known GitHub rate-limit window."""
     global _github_rate_limit_reset
-    if _github_rate_limit_reset == 0:
-        return False
-    if time.time() >= _github_rate_limit_reset:
-        _github_rate_limit_reset = 0
-        return False
-    return True
+    with _GITHUB_CACHE_LOCK:
+        if _github_rate_limit_reset == 0:
+            return False
+        if time.time() >= _github_rate_limit_reset:
+            _github_rate_limit_reset = 0
+            return False
+        return True
 
 
 def _load_github_token():
@@ -976,14 +1047,16 @@ def _github_api_get(url):
 
     # Check cache
     now = time.time()
-    cached = _github_cache.get(url)
-    if cached and (now - cached[0]) < _github_cache_ttl:
-        _github_request_errors.pop(url, None)
-        return cached[1], False
+    with _GITHUB_CACHE_LOCK:
+        cached = _github_cache.get(url)
+        if cached and (now - cached[0]) < _github_cache_ttl:
+            _github_request_errors.pop(url, None)
+            return cached[1], False
 
     # If we are inside a known rate-limit window, skip immediately
     if _github_rate_limited_now():
-        _github_request_errors[url] = "GitHub API 正在限流，请等待额度重置后重试"
+        with _GITHUB_CACHE_LOCK:
+            _github_request_errors[url] = "GitHub API 正在限流，请等待额度重置后重试"
         return None, True
 
     try:
@@ -996,23 +1069,18 @@ def _github_api_get(url):
             # Check remaining rate limit from response headers
             remaining = resp.headers.get("X-RateLimit-Remaining", "")
             reset_ts = resp.headers.get("X-RateLimit-Reset", "")
-            if remaining == "0":
-                try:
-                    _github_rate_limit_reset = int(reset_ts) if reset_ts else int(now + 3600)
-                except Exception:
-                    _github_rate_limit_reset = int(now + 3600)
             data = json.loads(raw)
-            _github_cache[url] = (now, data)
-            _github_request_errors.pop(url, None)
+            with _GITHUB_CACHE_LOCK:
+                if remaining == "0":
+                    try:
+                        _github_rate_limit_reset = int(reset_ts) if reset_ts else int(now + 3600)
+                    except Exception:
+                        _github_rate_limit_reset = int(now + 3600)
+                _github_cache[url] = (now, data)
+                _github_request_errors.pop(url, None)
             return data, False
     except urllib.error.HTTPError as e:
         limited = e.code == 403 or e.code == 429
-        if limited:
-            reset_ts = e.headers.get("X-RateLimit-Reset", "")
-            try:
-                _github_rate_limit_reset = int(reset_ts) if reset_ts else int(now + 3600)
-            except Exception:
-                _github_rate_limit_reset = int(now + 3600)
         if e.code == 401:
             reason = "GitHub Token 无效或已过期"
         elif e.code == 404:
@@ -1025,17 +1093,27 @@ def _github_api_get(url):
             reason = "GitHub API 限流，或当前 Token 权限不足"
         else:
             reason = f"GitHub API 返回 HTTP {e.code}"
-        _github_request_errors[url] = reason
+        with _GITHUB_CACHE_LOCK:
+            if limited:
+                reset_ts = e.headers.get("X-RateLimit-Reset", "")
+                try:
+                    _github_rate_limit_reset = int(reset_ts) if reset_ts else int(now + 3600)
+                except Exception:
+                    _github_rate_limit_reset = int(now + 3600)
+            _github_request_errors[url] = reason
         return None, limited
     except urllib.error.URLError as e:
         detail = str(getattr(e, "reason", "") or e)
-        _github_request_errors[url] = f"GitHub 网络连接失败：{detail[:120]}"
+        with _GITHUB_CACHE_LOCK:
+            _github_request_errors[url] = f"GitHub 网络连接失败：{detail[:120]}"
         return None, False
     except (TimeoutError, subprocess.TimeoutExpired):
-        _github_request_errors[url] = "GitHub 请求超时"
+        with _GITHUB_CACHE_LOCK:
+            _github_request_errors[url] = "GitHub 请求超时"
         return None, False
     except Exception as e:
-        _github_request_errors[url] = f"GitHub 请求失败：{str(e)[:120]}"
+        with _GITHUB_CACHE_LOCK:
+            _github_request_errors[url] = f"GitHub 请求失败：{str(e)[:120]}"
         return None, False
 
 

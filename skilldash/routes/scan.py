@@ -5,15 +5,19 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import re
 import shutil
+import threading
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 
+from skilldash.cache_store import SingleFlight, atomic_write_json, file_stat_sig, get_path_lock
 from skilldash.content_hash import check_content_changes
 from skilldash.discovery import (
     _agent_from_path,
@@ -26,6 +30,7 @@ from skilldash.discovery import (
 )
 from skilldash.overlap import _find_same_name_duplicates
 from skilldash.paths import CACHE_DIR
+from skilldash.skill_parser import parse_frontmatter
 from skilldash.source_ops import (
     GITHUB_TOKEN,
     check_upstream_status,
@@ -33,7 +38,106 @@ from skilldash.source_ops import (
     detect_source_local,
     get_github_rate_limit,
 )
-from skilldash.understanding import compact_understanding, understand_skill
+from skilldash.understanding import (
+    SCHEMA_VERSION as UNDERSTANDING_SCHEMA_VERSION,
+    compact_understanding,
+    understand_skill,
+)
+
+_GLOBAL_STATS_FLIGHT = SingleFlight()
+_UNDERSTANDING_MEM_LOCK = threading.Lock()
+_UNDERSTANDING_MEM_CACHE: dict[str, tuple[tuple[int, int], dict]] = {}
+
+_WARM_LOCK = threading.Lock()
+_WARM_IN_FLIGHT = False
+
+
+def _read_cached_understanding(
+    skill_dir: Path,
+    skill_md: Path,
+    cache_root: Path,
+    *,
+    fm_name: str = "",
+    raw_content: str | None = None,
+) -> dict | None:
+    """Read compact understanding from memory or existing disk cache ONLY.
+
+    Never runs regex classification or writes cache files on the hot path.
+    Returns None on cache miss so the caller can return immediately and
+    schedule background warming.
+    """
+    sig = file_stat_sig(skill_md)
+    if sig is None:
+        return None
+    mem_key = str(skill_md)
+    with _UNDERSTANDING_MEM_LOCK:
+        cached = _UNDERSTANDING_MEM_CACHE.get(mem_key)
+        if cached is not None and cached[0] == sig:
+            return cached[1]
+
+    under_dir = Path(cache_root) / "understanding"
+    if not under_dir.is_dir():
+        return None
+
+    try:
+        content = raw_content if raw_content is not None else skill_md.read_text("utf-8", errors="ignore")
+        content_hash = hashlib.sha256(content.encode("utf-8", errors="ignore")).hexdigest()
+        name = (fm_name or skill_dir.name).strip() or skill_dir.name
+        safe_name = re.sub(r"[^a-zA-Z0-9_.@+-]+", "_", name)[:80] or "skill"
+        cache_path = under_dir / f"{safe_name}-{content_hash[:16]}.json"
+        if not cache_path.is_file():
+            return None
+        full = json.loads(cache_path.read_text(encoding="utf-8"))
+        if (
+            full.get("schema") == UNDERSTANDING_SCHEMA_VERSION
+            and full.get("content_hash") == content_hash
+        ):
+            compact = compact_understanding(full)
+            with _UNDERSTANDING_MEM_LOCK:
+                _UNDERSTANDING_MEM_CACHE[mem_key] = (sig, compact)
+            return compact
+    except Exception:
+        return None
+    return None
+
+
+def _schedule_understanding_warm(skill_dirs: list[Path], cache_root: Path) -> bool:
+    """Kick off a single background daemon thread to warm uncached skill understandings.
+
+    Returns True if a new warmer thread was started, False if one is already running.
+    """
+    global _WARM_IN_FLIGHT
+    if not skill_dirs:
+        return False
+    with _WARM_LOCK:
+        if _WARM_IN_FLIGHT:
+            return False
+        _WARM_IN_FLIGHT = True
+
+    dirs_snapshot = list(skill_dirs)
+
+    def _worker():
+        global _WARM_IN_FLIGHT
+        try:
+            for d in dirs_snapshot:
+                skill_md = d / "SKILL.md"
+                sig = file_stat_sig(skill_md)
+                if sig is None:
+                    continue
+                try:
+                    full = understand_skill(d, cache_root)
+                    compact = compact_understanding(full)
+                    with _UNDERSTANDING_MEM_LOCK:
+                        _UNDERSTANDING_MEM_CACHE[str(skill_md)] = (sig, compact)
+                except Exception:
+                    continue
+        finally:
+            with _WARM_LOCK:
+                _WARM_IN_FLIGHT = False
+
+    t = threading.Thread(target=_worker, name="skill-understanding-warmer", daemon=True)
+    t.start()
+    return True
 
 
 def _source_recovery_actionability(detail):
@@ -69,7 +173,7 @@ class ScanRoutes:
         self._json_response({"ok": True, "msg": "upstream hash 缓存已清空"})
 
     def _global_stats(self):
-        self._json_response(_scan_global_categories())
+        self._json_response(_GLOBAL_STATS_FLIGHT.do("global_stats", _scan_global_categories))
 
     def _scan_result(self):
         self._serve_json(CACHE_DIR / "scan-result.json")
@@ -135,6 +239,8 @@ class ScanRoutes:
 
         start = time.time()
         skills = []
+        uncached_dirs = []
+        has_under_cache_dir = (CACHE_DIR / "understanding").is_dir()
         for d in sorted(target_dir.iterdir()):
             if not _is_skill_entry(d, include_broken=True):
                 continue
@@ -142,45 +248,33 @@ class ScanRoutes:
             name = d.name
             description = ""
             category = ""
+            fm_name = ""
             kind = _skill_entry_kind(d)
-            # Quick frontmatter parse
-            if skill_md.exists():
-                try:
-                    text = skill_md.read_text("utf-8", errors="ignore")[:2000]
-                    if text.startswith("---"):
-                        end = text.find("---", 3)
-                        if end > 0:
-                            fm = text[3:end]
-                            fm_lines = fm.splitlines()
-                            for i, line in enumerate(fm_lines):
-                                stripped = line.strip()
-                                if stripped.startswith("description:"):
-                                    val = stripped.split(":", 1)[1].strip()
-                                    # Strip YAML multiline indicators (>, |, >-, |-, >+, |+)
-                                    if val in (">", "|", ">-", "|-", ">+", "|+"):
-                                        # Collect indented continuation lines
-                                        parts = []
-                                        for cont in fm_lines[i + 1:]:
-                                            if cont and not cont[0].isspace():
-                                                break
-                                            parts.append(cont.strip())
-                                        description = " ".join(parts)
-                                    elif val.startswith('"') and val.endswith('"'):
-                                        description = val[1:-1]
-                                    elif val.startswith("'") and val.endswith("'"):
-                                        description = val[1:-1]
-                                    else:
-                                        description = val.strip("'\"")
-                                elif stripped.startswith("category:"):
-                                    category = stripped.split(":", 1)[1].strip().strip("'\"")
-                except Exception:
-                    pass
             understanding = None
             if skill_md.exists():
+                raw_content = None
                 try:
-                    understanding = compact_understanding(understand_skill(d, CACHE_DIR))
+                    if has_under_cache_dir:
+                        raw_content = skill_md.read_text("utf-8", errors="ignore")
+                        fm, _ = parse_frontmatter(raw_content[:4000])
+                    else:
+                        with skill_md.open("r", encoding="utf-8", errors="ignore") as fh:
+                            head_text = fh.read(4000)
+                        fm, _ = parse_frontmatter(head_text)
+                    description = str(fm.get("description") or "").strip()
+                    category = str(fm.get("category") or "").strip()
+                    fm_name = str(fm.get("name") or "").strip()
                 except Exception:
-                    understanding = None
+                    pass
+                understanding = _read_cached_understanding(
+                    d,
+                    skill_md,
+                    CACHE_DIR,
+                    fm_name=fm_name,
+                    raw_content=raw_content,
+                )
+                if understanding is None:
+                    uncached_dirs.append(d)
             skills.append({
                 "name": name,
                 "description": description,
@@ -189,6 +283,9 @@ class ScanRoutes:
                 "agent": "",
                 "understanding": understanding,
             })
+
+        if uncached_dirs:
+            _schedule_understanding_warm(uncached_dirs, CACHE_DIR)
 
         # Build scan-like response
         home = Path.home()
@@ -409,12 +506,11 @@ class ScanRoutes:
 
         result["duration_ms"] = int((time.time() - t0) * 1000)
 
-        # Cache result
+        # Cache result atomically
         try:
-            CACHE_DIR.mkdir(parents=True, exist_ok=True)
-            (CACHE_DIR / "scan-result.json").write_text(
-                json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8"
-            )
+            cf = CACHE_DIR / "scan-result.json"
+            with get_path_lock(cf):
+                atomic_write_json(cf, result)
         except Exception:
             pass
 

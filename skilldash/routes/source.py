@@ -15,6 +15,7 @@ import time
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 
+from skilldash.cache_store import atomic_write_json, get_path_lock
 from skilldash.content_hash import check_content_changes
 from skilldash.discovery import (
     _agent_from_path,
@@ -31,11 +32,39 @@ from skilldash.host_inspectors import (
     load_mcp_inventory,
 )
 from skilldash.paths import CACHE_DIR, STATE_DIR
+from skilldash.skill_parser import parse_frontmatter
 from skilldash.source_ops import (
     agent_name_for_target, install_skill, install_skill_npx,
     detect_source_local, _build_owner_aggregations,
 )
 from skilldash.understanding import compact_understanding, understand_skill
+
+
+_INVENTORY_LAYERS = frozenset({
+    "plugin-marketplace",
+    "plugin-cache",
+    "package-cache",
+    "backup-snapshot",
+})
+_INVENTORY_CATEGORIES = frozenset({"marketplace", "cache", "backup"})
+
+
+def _extract_md_description(md_path: Path, fallback_first_line: bool = False) -> str:
+    """Extract description from frontmatter using shared skill_parser."""
+    try:
+        text = md_path.read_text("utf-8", errors="ignore")[:4000]
+        fm, body = parse_frontmatter(text)
+        desc = str(fm.get("description") or "").strip()
+        if desc:
+            return desc
+        if fallback_first_line and body:
+            for line in body.splitlines():
+                line = line.strip().lstrip("#").strip()
+                if line and not line.startswith("---"):
+                    return line[:160]
+    except Exception:
+        pass
+    return ""
 
 
 def _cs_log(msg: str) -> None:
@@ -198,25 +227,7 @@ class SourceRoutes:
             for f in sorted(source_dir.iterdir()):
                 if not f.is_file() or f.suffix != ".md":
                     continue
-                description = ""
-                try:
-                    text = f.read_text("utf-8", errors="ignore")[:2000]
-                    if text.startswith("---"):
-                        end = text.find("---", 3)
-                        if end > 0:
-                            for line in text[3:end].splitlines():
-                                line = line.strip()
-                                if line.startswith("description:"):
-                                    description = line.split(":", 1)[1].strip().strip("'\"")
-                                    break
-                    if not description:
-                        for line in text.splitlines():
-                            line = line.strip().lstrip("#").strip()
-                            if line and not line.startswith("---"):
-                                description = line[:160]
-                                break
-                except Exception:
-                    pass
+                description = _extract_md_description(f, fallback_first_line=True)
                 result.append({
                     "name": f.stem,
                     "description": description,
@@ -229,21 +240,8 @@ class SourceRoutes:
                     continue
                 skill_md = d / "SKILL.md"
                 name = d.name
-                description = ""
                 kind = _skill_entry_kind(d)
-                if skill_md.exists():
-                    try:
-                        text = skill_md.read_text("utf-8", errors="ignore")[:2000]
-                        if text.startswith("---"):
-                            end = text.find("---", 3)
-                            if end > 0:
-                                fm = text[3:end]
-                                for line in fm.splitlines():
-                                    line = line.strip()
-                                    if line.startswith("description:"):
-                                        description = line.split(":", 1)[1].strip().strip("'\"")
-                    except Exception:
-                        pass
+                description = _extract_md_description(skill_md) if skill_md.exists() else ""
                 understanding = None
                 if with_understanding and skill_md.exists():
                     try:
@@ -336,12 +334,7 @@ class SourceRoutes:
 
     def _add_custom_source(self):
         """Add a custom source path. Checks for duplicates against auto-discovered dirs."""
-        length = int(self.headers.get('Content-Length', 0))
-        body = self.rfile.read(length).decode('utf-8') if length else '{}'
-        try:
-            data = json.loads(body)
-        except Exception:
-            data = {}
+        data = self._read_json() or {}
         new_path = data.get("path", "").strip()
         if not new_path:
             self._json_response({"error": "missing path"}, status=400)
@@ -386,6 +379,7 @@ class SourceRoutes:
         if added:
             paths.append(new_path)
             self._save_custom_sources(paths)
+            self._invalidate_runtime_caches()
         self._json_response({"ok": True, "path": new_path, "paths": paths})
         self._log_history(
             "add_source",
@@ -408,6 +402,7 @@ class SourceRoutes:
         if removed:
             paths.remove(rm_path)
             self._save_custom_sources(paths)
+            self._invalidate_runtime_caches()
         self._json_response({"ok": True, "paths": paths})
         self._log_history(
             "remove_source",
@@ -429,247 +424,287 @@ class SourceRoutes:
         return []
 
     def _save_custom_sources(self, paths):
-        """Save user-defined custom source paths."""
-        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        """Save user-defined custom source paths atomically."""
         cf = STATE_DIR / "custom-sources.json"
-        cf.write_text(json.dumps(paths, ensure_ascii=False, indent=2), encoding="utf-8")
+        with get_path_lock(cf):
+            atomic_write_json(cf, paths, indent=2)
 
     def _list_targets(self):
         """List all discovered skill directories grouped by agent.
-        Uses shared _discover_skill_dirs for directory discovery.
-        Results are cached for 180 seconds (3 minutes) to avoid repeated filesystem scans.
+
+        Uses singleflight + thread-safe pre-serialized bytes cache (TTL 180s).
+        Default response is compact (targets[] + groups[].dir_indices); pass
+        ?full=1 or ?compact=0 for legacy expanded groups[].dirs.
+        Optional ?view=active filters out marketplace/cache/backup inventory.
         """
         query = parse_qs(urlparse(self.path).query)
-        force_refresh = query.get("refresh", ["0"])[0].lower() in ("1", "true", "yes")
-        cached = self._targets_cache_hit(force_refresh)
-        if cached is not None:
-            current = self._current_target()
-            for t in cached.get("targets", []):
-                t["is_current"] = t["path"] == current
-            self._json_response(cached)
-            return
+        force_refresh = (
+            query.get("refresh", ["0"])[0].lower() in ("1", "true", "yes")
+            or query.get("force", ["0"])[0].lower() in ("1", "true", "yes")
+        )
+        full_param = query.get("full", ["0"])[0].lower() in ("1", "true", "yes")
+        compact_param = query.get("compact", [""])[0].lower()
+        if full_param or compact_param in ("0", "false", "no"):
+            compact = False
+        else:
+            compact = True
+        view = query.get("view", ["all"])[0].lower()
+        if view not in ("all", "active"):
+            view = "all"
 
-        home = Path.home()
         current = self._current_target()
 
-        # Reuse shared discovery
-        skill_dirs = _discover_skill_dirs(force=force_refresh)
-        command_dirs = _discover_command_dirs()
+        def _compute_base():
+            home = Path.home()
+            skill_dirs = _discover_skill_dirs(force=force_refresh)
+            command_dirs = _discover_command_dirs()
 
-        targets = []
-        for skills_dir in skill_dirs:
-            rel = str(skills_dir).replace(str(home), "~")
-            # Use shared agent detection
-            agent = _agent_from_path(str(skills_dir))
-            governance = _classify_skill_dir_detail(skills_dir)
-            # buddy 组织目录/聚合根(marketplace 容器、skills/connectors 聚合)→ 隐藏,不进 targets
-            if governance.get("_buddy_hidden"):
-                continue
-            layer = governance.get("layer", "")
-            # OpenClaw shared-link 层:软链指向 ~/.agents/skills,真实 skill 已在那里
-            # 计数。这里只是展示链接层,不重复计数(避免 qiaomu/vercel/weread 列两份)。
-            if layer == "shared-link":
-                count = 0
-                # 收集断链软链,供前端标"待修复"。有效软链不计入(归 ~/.agents/skills)。
-                broken_links = []
+            targets = []
+            for skills_dir in skill_dirs:
+                rel = str(skills_dir).replace(str(home), "~")
+                agent = _agent_from_path(str(skills_dir))
+                governance = _classify_skill_dir_detail(skills_dir)
+                # buddy 组织目录/聚合根(marketplace 容器、skills/connectors 聚合)→ 隐藏,不进 targets
+                if governance.get("_buddy_hidden"):
+                    continue
+                layer = governance.get("layer", "")
+                if layer == "shared-link":
+                    count = 0
+                    broken_links = []
+                    try:
+                        for d in skills_dir.iterdir():
+                            if d.is_symlink() and not d.exists():
+                                broken_links.append(d.name)
+                    except (PermissionError, OSError):
+                        pass
+                    governance["broken_symlinks"] = sorted(broken_links)
+                    governance["broken_link_count"] = len(broken_links)
+                    targets.append({
+                        "path": str(skills_dir),
+                        "rel": rel,
+                        "name": agent,
+                        "count": count,
+                        "type": "skills",
+                        "is_current": False,
+                        **governance,
+                    })
+                    continue
                 try:
-                    for d in skills_dir.iterdir():
-                        if d.is_symlink() and not d.exists():
-                            broken_links.append(d.name)
+                    count = 0
+                    with os.scandir(skills_dir) as it:
+                        for entry in it:
+                            try:
+                                if (entry.is_dir(follow_symlinks=False) or entry.is_symlink()) and os.path.exists(
+                                    os.path.join(entry.path, "SKILL.md")
+                                ):
+                                    count += 1
+                            except OSError:
+                                continue
                 except (PermissionError, OSError):
-                    pass
-                governance["broken_symlinks"] = sorted(broken_links)
-                governance["broken_link_count"] = len(broken_links)
+                    continue
+                if count == 0:
+                    continue
                 targets.append({
                     "path": str(skills_dir),
                     "rel": rel,
                     "name": agent,
                     "count": count,
                     "type": "skills",
-                    "is_current": str(skills_dir) == current,
+                    "is_current": False,
                     **governance,
                 })
-                continue
-            count = sum(1 for d in skills_dir.iterdir()
-                       if (d.is_dir() or d.is_symlink()) and (d / "SKILL.md").exists())
-            if count == 0:
-                continue
-            targets.append({
-                "path": str(skills_dir),
-                "rel": rel,
-                "name": agent,
-                "count": count,
-                "type": "skills",
-                "is_current": str(skills_dir) == current,
-                **governance,
-            })
 
-        # Add command directories
-        for commands_dir in command_dirs:
-            count = sum(1 for f in commands_dir.iterdir() if f.is_file() and f.suffix == ".md")
-            if count == 0:
-                continue
-            rel = str(commands_dir).replace(str(home), "~")
-            agent = _agent_from_path(str(commands_dir))
-            targets.append({
-                "path": str(commands_dir),
-                "rel": rel,
-                "name": agent,
-                "count": count,
-                "type": "commands",
-                "is_current": False,
-                "category": "commands",
-                "policy": "review",
-                "layer": "commands",
-                "layer_label": "命令",
-                "policy_label": "复核",
-            })
+            for commands_dir in command_dirs:
+                try:
+                    count = sum(1 for f in commands_dir.iterdir() if f.is_file() and f.suffix == ".md")
+                except (PermissionError, OSError):
+                    continue
+                if count == 0:
+                    continue
+                rel = str(commands_dir).replace(str(home), "~")
+                agent = _agent_from_path(str(commands_dir))
+                targets.append({
+                    "path": str(commands_dir),
+                    "rel": rel,
+                    "name": agent,
+                    "count": count,
+                    "type": "commands",
+                    "is_current": False,
+                    "category": "commands",
+                    "policy": "review",
+                    "layer": "commands",
+                    "layer_label": "命令",
+                    "policy_label": "复核",
+                })
 
-        targets.sort(key=lambda t: (0 if t["is_current"] else 1, -t["count"]))
+            profile_summaries = host_profile_summaries_by_agent(home)
+            return {
+                "targets": targets,
+                "profile_summaries": profile_summaries,
+            }
 
-        # Group by agent name
-        profile_summaries = host_profile_summaries_by_agent(home)
-        grouped = {}
-        for t in targets:
-            agent = t["name"]
-            if agent not in grouped:
-                grouped[agent] = {
-                    "agent": agent,
-                    "dirs": [],
-                    "total_skills": 0,
-                    "profile_summary": profile_summaries.get(agent),
-                }
-            grouped[agent]["dirs"].append(t)
-            grouped[agent]["total_skills"] += t["count"]
+        entry = self._targets_cache_get_or_compute(
+            force_refresh=force_refresh,
+            compute_fn=_compute_base,
+        )
 
-        # Derive per-agent readiness after aggregation (layer/extension_type now known)
-        for _agent, _g in grouped.items():
-            _summary = _g.get("profile_summary")
-            _r = _derive_group_readiness(_g["dirs"], _g["total_skills"], _summary)
-            _g["readiness"] = _r
-            _g["readiness_label"] = READINESS_META[_r]["label"]
-            # profile_family 单独挂顶层(便于前端不挖 profile_summary);profile_summary 已含
-            _g["profile_family"] = _summary.get("family") if _summary else None
-            # Agent 形态:cli / app / ide
-            _g["agent_form"] = _derive_agent_form(_agent, _g["dirs"], _summary)
-            # 按 extension_type 聚合构成
-            _g["extension_breakdown"] = _extension_breakdown(_g["dirs"])
+        def _render_variant():
+            base = entry["base"]
+            raw_targets = base["targets"]
+            profile_summaries = base.get("profile_summaries") or {}
+            total_all = len(raw_targets)
 
-        # Sort groups: current target's group first, then by total skills desc
-        current_agent = next((t["name"] for t in targets if t["is_current"]), "")
-        groups = sorted(grouped.values(),
-                        key=lambda g: (0 if g["agent"] == current_agent else 1, -g["total_skills"]))
+            # Apply current-target flag and optional view=active filter without mutating base
+            rendered_targets = []
+            for t in raw_targets:
+                is_cur = t["path"] == current
+                if view == "active" and not is_cur:
+                    if (t.get("layer") in _INVENTORY_LAYERS
+                            or t.get("category") in _INVENTORY_CATEGORIES):
+                        continue
+                item = dict(t)
+                item["is_current"] = is_cur
+                rendered_targets.append(item)
 
-        # Flat list for backward compat + grouped view
-        result = {"targets": targets, "groups": groups}
-        self._targets_cache_store(result)
-        self._json_response(result)
+            rendered_targets.sort(key=lambda t: (0 if t["is_current"] else 1, -t["count"]))
+
+            grouped = {}
+            group_dirs = {}
+            for idx, t in enumerate(rendered_targets):
+                agent = t["name"]
+                if agent not in grouped:
+                    grouped[agent] = {
+                        "agent": agent,
+                        "dir_indices": [],
+                        "total_skills": 0,
+                        "profile_summary": profile_summaries.get(agent),
+                    }
+                    group_dirs[agent] = []
+                grouped[agent]["dir_indices"].append(idx)
+                group_dirs[agent].append(t)
+                grouped[agent]["total_skills"] += t["count"]
+
+            for _agent, _g in grouped.items():
+                _dirs = group_dirs[_agent]
+                _summary = _g.get("profile_summary")
+                _r = _derive_group_readiness(_dirs, _g["total_skills"], _summary)
+                _g["readiness"] = _r
+                _g["readiness_label"] = READINESS_META[_r]["label"]
+                _g["profile_family"] = _summary.get("family") if _summary else None
+                _g["agent_form"] = _derive_agent_form(_agent, _dirs, _summary)
+                _g["extension_breakdown"] = _extension_breakdown(_dirs)
+                if not compact:
+                    _g["dirs"] = _dirs
+
+            current_agent = next((t["name"] for t in rendered_targets if t["is_current"]), "")
+            groups = sorted(
+                grouped.values(),
+                key=lambda g: (0 if g["agent"] == current_agent else 1, -g["total_skills"]),
+            )
+            payload = {
+                "compact": compact,
+                "targets": rendered_targets,
+                "groups": groups,
+            }
+            if view == "active":
+                payload["view"] = "active"
+                payload["total_all_targets"] = total_all
+            return payload
+
+        raw, gz, etag = self._targets_cache_get_rendered(
+            entry,
+            (current, compact, view),
+            _render_variant,
+        )
+        self._json_bytes_response(raw, gzip_bytes=gz, etag=etag)
 
     def _source_aggregations(self):
         """GET — 按 owner/repo 聚合有来源的 skill(只读,0 GitHub API)。
 
         给「按作者/仓库聚合」视图用。只收 category∈{user,project}(同 scan.py),
         每个 skill 调 detect_source_local 三信号;source=='unknown' 跳过。
-        3 分钟缓存,attach 补来源后失效。
+        3 分钟单飞缓存 + 预序列化 bytes,attach 补来源后失效。
         """
         query = parse_qs(urlparse(self.path).query)
-        force_refresh = query.get("refresh", ["0"])[0].lower() in ("1", "true", "yes")
-        cached = self._source_aggregations_cache_hit(force_refresh)
-        if cached is not None:
-            self._json_response(cached)
-            return
+        force_refresh = (
+            query.get("refresh", ["0"])[0].lower() in ("1", "true", "yes")
+            or query.get("force", ["0"])[0].lower() in ("1", "true", "yes")
+        )
 
-        home = Path.home()
-        skill_entries = []
-        unknown_skills = []  # source=unknown 的 skill,单独收集喂「未知来源」桶
-        for skills_dir in _discover_skill_dirs():
-            governance = _classify_skill_dir_detail(skills_dir)
-            if governance.get("_buddy_hidden"):
-                continue
-            # shared-link 层(软链指向 ~/.agents/skills)跳过:真实 skill 已在目标层
-            # 计数,这里重复检测会让 vercel/npx 类 skill 虚高成"跨 N 应用"(同 _list_targets:468 口径)。
-            if governance.get("layer") == "shared-link":
-                continue
-            # vendor-bundled(宿主预置 / optional-skills / migration archive)跳过:
-            # 不是用户装的,补来源无意义;其 category 常是 project 但 layer 暴露真相。
-            if governance.get("layer") == "vendor-bundled":
-                continue
-            if governance.get("category", "") not in ("user", "project"):
-                continue
-            agent = _agent_from_path(str(skills_dir))
-            try:
-                children = list(skills_dir.iterdir())
-            except (PermissionError, OSError):
-                continue
-            for d in children:
-                if not _is_skill_entry(d, include_broken=True):
+        def _compute():
+            home = Path.home()
+            skill_entries = []
+            unknown_skills = []  # source=unknown 的 skill,单独收集喂「未知来源」桶
+            for skills_dir in _discover_skill_dirs():
+                governance = _classify_skill_dir_detail(skills_dir)
+                if governance.get("_buddy_hidden"):
                     continue
-                if d.is_symlink():
-                    continue  # 软链 skill 跳过:真实副本在目标目录计,避免软链重复撑高 agent_count
-                skill_md = d / "SKILL.md"
-                if not skill_md.exists():
+                if governance.get("layer") == "shared-link":
                     continue
-                name = d.name
-                kind = _skill_entry_kind(d)
-                description = ""
+                if governance.get("layer") == "vendor-bundled":
+                    continue
+                if governance.get("category", "") not in ("user", "project"):
+                    continue
+                agent = _agent_from_path(str(skills_dir))
                 try:
-                    text = skill_md.read_text("utf-8", errors="ignore")[:2000]
-                    if text.startswith("---"):
-                        end = text.find("---", 3)
-                        if end > 0:
-                            for line in text[3:end].splitlines():
-                                line = line.strip()
-                                if line.startswith("description:"):
-                                    description = line.split(":", 1)[1].strip().strip("'\"")
-                                    break
-                except Exception:
-                    pass
-                info = detect_source_local(d)
-                parent_dir = str(skills_dir)
-                entry = {
-                    "name": name,
-                    "dir": str(d),
-                    "parent_dir": parent_dir,
-                    "rel": str(d).replace(str(home), "~"),
-                    "agent": agent,
-                    "kind": kind,
-                    "description": description,
-                    "source": info.get("source", "unknown"),
-                    "repo": info.get("repo", ""),
-                    "ref": info.get("ref", ""),
-                    "subdir": info.get("subdir", ""),
-                }
-                if info.get("source") == "unknown":
-                    # 无来源 → 进「未知来源」桶。只收 active-root(全局用户根),排除
-                    # project-local(hf-case-video 等项目测试爆炸)+ vendor-bundled(顶部已排)。
-                    if governance.get("layer") == "active-root":
-                        unknown_skills.append({
-                            "name": name,
-                            "dir": str(d),
-                            "parent_dir": parent_dir,
-                            "rel": str(d).replace(str(home), "~"),
-                            "agent": agent,
-                            "source": "unknown",
-                            "description": description,
-                        })
-                else:
-                    skill_entries.append(entry)
+                    children = list(skills_dir.iterdir())
+                except (PermissionError, OSError):
+                    continue
+                for d in children:
+                    if not _is_skill_entry(d, include_broken=True):
+                        continue
+                    if d.is_symlink():
+                        continue
+                    skill_md = d / "SKILL.md"
+                    if not skill_md.exists():
+                        continue
+                    name = d.name
+                    kind = _skill_entry_kind(d)
+                    description = _extract_md_description(skill_md)
+                    info = detect_source_local(d)
+                    parent_dir = str(skills_dir)
+                    entry = {
+                        "name": name,
+                        "dir": str(d),
+                        "parent_dir": parent_dir,
+                        "rel": str(d).replace(str(home), "~"),
+                        "agent": agent,
+                        "kind": kind,
+                        "description": description,
+                        "source": info.get("source", "unknown"),
+                        "repo": info.get("repo", ""),
+                        "ref": info.get("ref", ""),
+                        "subdir": info.get("subdir", ""),
+                    }
+                    if info.get("source") == "unknown":
+                        if governance.get("layer") == "active-root":
+                            unknown_skills.append({
+                                "name": name,
+                                "dir": str(d),
+                                "parent_dir": parent_dir,
+                                "rel": str(d).replace(str(home), "~"),
+                                "agent": agent,
+                                "source": "unknown",
+                                "description": description,
+                            })
+                    else:
+                        skill_entries.append(entry)
 
-        result = _build_owner_aggregations(skill_entries)
-        result["unknown_skills"] = sorted(unknown_skills, key=lambda x: x["name"])
-        result["unknown_count"] = len(unknown_skills)
-        result["generated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
-        self._source_aggregations_cache_store(result)
-        self._json_response(result)
+            result = _build_owner_aggregations(skill_entries)
+            result["unknown_skills"] = sorted(unknown_skills, key=lambda x: x["name"])
+            result["unknown_count"] = len(unknown_skills)
+            result["generated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+            return result
+
+        entry = self._source_aggregations_cache_get_or_compute(
+            force_refresh=force_refresh,
+            compute_fn=_compute,
+        )
+        self._json_bytes_response(entry["raw"], gzip_bytes=entry["gz"], etag=entry["etag"])
 
     def _set_target(self):
         """Switch target — fast scan directly, no bash subprocess."""
-        length = int(self.headers.get('Content-Length', 0))
-        body = self.rfile.read(length).decode('utf-8') if length else '{}'
-        try:
-            data = json.loads(body)
-        except Exception:
-            data = {}
+        data = self._read_json() or {}
         target_path = data.get("target", "")
         if not target_path:
             self._json_response({"error": "missing target"}, status=400)
@@ -686,12 +721,16 @@ class SourceRoutes:
             self._json_response({"error": f"not a directory: {target_path}"}, status=400)
             return
 
-        # Write to dedicated state file so _current_target picks it up
-        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        # Atomically write to dedicated state file so _current_target picks it up
         home = Path.home()
         rel = str(target_path).replace(str(home), "~")
         ct_file = STATE_DIR / "current-target.json"
-        ct_file.write_text(json.dumps({"path": rel, "label": Path(target_path).parent.name}, ensure_ascii=False, indent=2), encoding="utf-8")
+        with get_path_lock(ct_file):
+            atomic_write_json(
+                ct_file,
+                {"path": rel, "label": Path(target_path).parent.name},
+                indent=2,
+            )
 
         self._log_history(
             "switch_target",
@@ -707,12 +746,7 @@ class SourceRoutes:
 
     def _steal_skill(self):
         """Install a skill from GitHub URL — pure Python, no dashboard."""
-        length = int(self.headers.get('Content-Length', 0))
-        body = self.rfile.read(length).decode('utf-8') if length else '{}'
-        try:
-            data = json.loads(body)
-        except Exception:
-            data = {}
+        data = self._read_json() or {}
         source = data.get("source", "").strip()
         skill_name = data.get("name", "").strip()
         names_raw = data.get("names", [])
@@ -760,12 +794,7 @@ class SourceRoutes:
         agent 映射:当前 target 路径 → skills CLI -a 值(claude-code/codex/
         cursor/...);映射不了回退 -g global(~/.agents/skills/)。
         """
-        length = int(self.headers.get('Content-Length', 0))
-        body = self.rfile.read(length).decode('utf-8') if length else '{}'
-        try:
-            data = json.loads(body)
-        except Exception:
-            data = {}
+        data = self._read_json() or {}
         package = data.get("package", "").strip()
         names_raw = data.get("names", [])
         names = None
@@ -823,12 +852,7 @@ class SourceRoutes:
         安全:skill_dir 必须 is_relative_to(home),与 _serve_preview 同口径;
         写操作(删/复制 target)不走这里,只读本地 SKILL.md 算 hash。
         """
-        length = int(self.headers.get('Content-Length', 0))
-        body = self.rfile.read(length).decode('utf-8') if length else '{}'
-        try:
-            data = json.loads(body)
-        except Exception:
-            data = {}
+        data = self._read_json() or {}
 
         snippets = data.get("snippets") or []
         if isinstance(snippets, str):
@@ -975,64 +999,65 @@ class SourceRoutes:
             cf = CACHE_DIR / "scan-result.json"
             if not cf.exists():
                 return
-            data = json.loads(cf.read_text("utf-8"))
-            name = skill_path.name
-            parent = str(skill_path.parent)
-            changed = False
-            # 1. source_status: dir 存的是父目录(scan.py str(tdir)),name 单独
-            for s in data.get("source_status", []):
-                if s.get("name") == name and s.get("dir") == parent:
-                    if s.get("source") != "steal-meta" or not s.get("repo"):
-                        s["source"] = "steal-meta"
-                        s["repo"] = repo
+            with get_path_lock(cf):
+                data = json.loads(cf.read_text("utf-8"))
+                name = skill_path.name
+                parent = str(skill_path.parent)
+                changed = False
+                # 1. source_status: dir 存的是父目录(scan.py str(tdir)),name 单独
+                for s in data.get("source_status", []):
+                    if s.get("name") == name and s.get("dir") == parent:
+                        if s.get("source") != "steal-meta" or not s.get("repo"):
+                            s["source"] = "steal-meta"
+                            s["repo"] = repo
+                            changed = True
+                # 2. upstream_sources: 更新同一真实 skill 的所有副本；没有则追加。
+                ups = data.get("upstream_sources", [])
+                status = "current" if installed_commit else "baseline_unknown"
+                error = "" if installed_commit else "已记录来源，但未保存本地安装基线"
+                matched = False
+                for u in ups:
+                    canonical = ""
+                    if u.get("canonical_dir"):
+                        try:
+                            canonical = str(Path(u["canonical_dir"]).expanduser().resolve())
+                        except Exception:
+                            canonical = ""
+                    if u.get("name") == name and (u.get("dir") == parent or canonical == str(skill_path)):
+                        u.update({
+                            "repo": repo,
+                            "status": status,
+                            "installed_commit": installed_commit,
+                            "latest_commit": installed_commit,
+                            "error": error,
+                            "source": "steal-meta",
+                            "ref": ref,
+                            "subdir": subdir,
+                            "url": url,
+                        })
+                        matched = True
                         changed = True
-            # 2. upstream_sources: 更新同一真实 skill 的所有副本；没有则追加。
-            ups = data.get("upstream_sources", [])
-            status = "current" if installed_commit else "baseline_unknown"
-            error = "" if installed_commit else "已记录来源，但未保存本地安装基线"
-            matched = False
-            for u in ups:
-                canonical = ""
-                if u.get("canonical_dir"):
-                    try:
-                        canonical = str(Path(u["canonical_dir"]).expanduser().resolve())
-                    except Exception:
-                        canonical = ""
-                if u.get("name") == name and (u.get("dir") == parent or canonical == str(skill_path)):
-                    u.update({
+                if not matched:
+                    ups.append({
+                        "name": name,
                         "repo": repo,
                         "status": status,
                         "installed_commit": installed_commit,
                         "latest_commit": installed_commit,
                         "error": error,
+                        "dir": parent,
                         "source": "steal-meta",
                         "ref": ref,
                         "subdir": subdir,
                         "url": url,
+                        "is_symlink": False,
+                        "link_target": "",
+                        "canonical_dir": str(skill_path),
                     })
-                    matched = True
+                    data["upstream_sources"] = ups
                     changed = True
-            if not matched:
-                ups.append({
-                    "name": name,
-                    "repo": repo,
-                    "status": status,
-                    "installed_commit": installed_commit,
-                    "latest_commit": installed_commit,
-                    "error": error,
-                    "dir": parent,
-                    "source": "steal-meta",
-                    "ref": ref,
-                    "subdir": subdir,
-                    "url": url,
-                    "is_symlink": False,
-                    "link_target": "",
-                    "canonical_dir": str(skill_path),
-                })
-                data["upstream_sources"] = ups
-                changed = True
-            if changed:
-                cf.write_text(json.dumps(data, ensure_ascii=False), "utf-8")
+                if changed:
+                    atomic_write_json(cf, data)
         except Exception:
             pass
 
@@ -1051,69 +1076,64 @@ class SourceRoutes:
             cf = CACHE_DIR / "scan-result.json"
             if not cf.exists():
                 return
-            data = json.loads(cf.read_text("utf-8"))
-            pairs = set()
-            for nm, parent in items:
-                try:
-                    pairs.add((nm, str(Path(parent).expanduser().resolve())))
-                except Exception:
-                    continue
-            if not pairs:
-                return
-            changed = False
-            for key in ("source_status", "upstream_sources"):
-                arr = data.get(key, [])
-                if not arr:
-                    continue
-                new_arr = [s for s in arr if (s.get("name"), s.get("dir")) not in pairs]
-                if len(new_arr) != len(arr):
-                    data[key] = new_arr
-                    changed = True
-            # structure_issues(损坏链接等):dir 是 skill 完整路径(含 name),与
-            # source_status 的 dir(父目录)语义不同——用 dir.parent 反推父目录对账。
-            # parent 是普通目录,resolve 不跟随 symlink,与 pairs 口径一致。
-            si = data.get("structure_issues", [])
-            if si:
-                new_si = []
-                for s in si:
-                    sdir = s.get("dir", "")
+            with get_path_lock(cf):
+                data = json.loads(cf.read_text("utf-8"))
+                pairs = set()
+                for nm, parent in items:
                     try:
-                        spar = str(Path(sdir).parent.resolve()) if sdir else ""
+                        pairs.add((nm, str(Path(parent).expanduser().resolve())))
                     except Exception:
-                        spar = ""
-                    if (s.get("name"), spar) in pairs:
-                        changed = True
                         continue
-                    new_si.append(s)
-                if len(new_si) != len(si):
-                    data["structure_issues"] = new_si
-            # duplicates(同名/同内容副本):location.dir 是父目录,组名在 grp.name
-            # (location.name 为 None)。删 (name, parent) → 从匹配组移除该 location;
-            # 剩余 <2 个的组解散(不再是重复)。不清的话删完副本界面残留(duplicates 没更新)。
-            for dkey in ("duplicates_same_name", "duplicates_identical"):
-                darr = data.get(dkey, [])
-                if not darr:
-                    continue
-                new_darr = []
-                for grp in darr:
-                    gname = grp.get("name")
-                    new_locs = []
-                    for l in grp.get("locations", []):
-                        ldir = l.get("dir", "")
+                if not pairs:
+                    return
+                changed = False
+                for key in ("source_status", "upstream_sources"):
+                    arr = data.get(key, [])
+                    if not arr:
+                        continue
+                    new_arr = [s for s in arr if (s.get("name"), s.get("dir")) not in pairs]
+                    if len(new_arr) != len(arr):
+                        data[key] = new_arr
+                        changed = True
+                si = data.get("structure_issues", [])
+                if si:
+                    new_si = []
+                    for s in si:
+                        sdir = s.get("dir", "")
                         try:
-                            lpar = str(Path(ldir).expanduser().resolve()) if ldir else ""
+                            spar = str(Path(sdir).parent.resolve()) if sdir else ""
                         except Exception:
-                            lpar = ""
-                        if (gname, lpar) not in pairs:
-                            new_locs.append(l)
-                    if len(new_locs) >= 2:
-                        grp["locations"] = new_locs
-                        new_darr.append(grp)
-                if len(new_darr) != len(darr):
-                    data[dkey] = new_darr
-                    changed = True
-            if changed:
-                cf.write_text(json.dumps(data, ensure_ascii=False), "utf-8")
+                            spar = ""
+                        if (s.get("name"), spar) in pairs:
+                            changed = True
+                            continue
+                        new_si.append(s)
+                    if len(new_si) != len(si):
+                        data["structure_issues"] = new_si
+                for dkey in ("duplicates_same_name", "duplicates_identical"):
+                    darr = data.get(dkey, [])
+                    if not darr:
+                        continue
+                    new_darr = []
+                    for grp in darr:
+                        gname = grp.get("name")
+                        new_locs = []
+                        for l in grp.get("locations", []):
+                            ldir = l.get("dir", "")
+                            try:
+                                lpar = str(Path(ldir).expanduser().resolve()) if ldir else ""
+                            except Exception:
+                                lpar = ""
+                            if (gname, lpar) not in pairs:
+                                new_locs.append(l)
+                        if len(new_locs) >= 2:
+                            grp["locations"] = new_locs
+                            new_darr.append(grp)
+                    if len(new_darr) != len(darr):
+                        data[dkey] = new_darr
+                        changed = True
+                if changed:
+                    atomic_write_json(cf, data)
         except Exception:
             pass
 
@@ -1133,12 +1153,7 @@ class SourceRoutes:
         installed_commit 建立比较基线；否则明确落为 baseline_unknown，不能
         误判成 outdated。写完清掉该 skill 的 upstream 短路缓存。
         """
-        length = int(self.headers.get('Content-Length', 0))
-        body = self.rfile.read(length).decode('utf-8') if length else '{}'
-        try:
-            data = json.loads(body)
-        except Exception:
-            data = {}
+        data = self._read_json() or {}
 
         skill_dir = str(data.get("skill_dir") or "").strip()
         repo = str(data.get("repo") or "").strip()

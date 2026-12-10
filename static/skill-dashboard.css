@@ -390,3 +390,11 @@ tbody tr:hover{background:var(--bg-hover)}
 .skill-card-export{background:none;border:1px solid var(--border-subtle);border-radius:4px;cursor:pointer;font-size:11px;padding:1px 5px;color:var(--text-muted);transition:color .15s,border-color .15s;line-height:1.4}
 .skill-card-export:hover{color:var(--accent);border-color:var(--accent)}
 .skill-cat-chip.active{box-shadow:0 0 0 1.5px var(--cat-c);font-weight:700}
+
+/* ── Lazy target dropdown & long-list rendering perf ── */
+.target-dropdown-search-wrap{position:sticky;top:0;z-index:2;padding:6px 8px;background:var(--bg-card);border-bottom:1px solid var(--border-subtle)}
+.target-dropdown-search{width:100%;padding:5px 8px;border-radius:5px;border:1px solid var(--border);background:var(--bg-card-alt);color:var(--text);font-size:11px;font-family:var(--font)}
+.target-dropdown-search:focus{outline:none;border-color:var(--accent);background:var(--bg-card)}
+.target-dropdown-more{padding:8px 10px;text-align:center;font-size:11px;font-weight:500;color:var(--accent);cursor:pointer;background:var(--bg-card-alt);border-top:1px solid var(--border-subtle);transition:background .12s}
+.target-dropdown-more:hover{background:var(--accent-bg)}
+.skill-card,.src-card,.issue-row,.tg-wrap{content-visibility:auto;contain-intrinsic-size:auto 72px}

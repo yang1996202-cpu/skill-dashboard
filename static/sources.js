@@ -534,10 +534,9 @@ async function rescanSources(btn){
     targets=td.targets||td;
     targetGroups=td.groups||[];
     _sourcesShowAll=false;
-    invalidateTargetsCache();
     renderSources();
-    updateTargetSelector(false,'full');
-    renderStats();
+    applyTargetsSummaryToSidebar();
+    scheduleDashboardRender();
   }catch(e){console.error('rescan failed',e);}
   finally{ if(btn){btn.disabled=false;btn.textContent=btn.dataset.old||'🔄 重新扫描';delete btn.dataset.old;} }
 }
