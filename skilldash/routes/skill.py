@@ -77,7 +77,8 @@ class SkillRoutes:
             self._json_response({"error": "invalid skill name"}, status=400)
             return
         skill_md = (resolved / safe_name / "SKILL.md").resolve()
-        if not skill_md.is_relative_to(resolved):
+        home_resolved = Path.home().resolve()
+        if not (skill_md.is_relative_to(resolved) or skill_md.is_relative_to(home_resolved)):
             self._json_response({"error": "invalid skill name"}, status=400)
             return
         if not skill_md.exists():
