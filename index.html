@@ -29,6 +29,7 @@
     <div class="nav-group">
       <div class="nav-group-label">概览</div>
       <div class="nav-item active" onclick="switchView('dashboard',this)"><span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="3.5" width="7" height="7" rx="1.8"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.8"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.8"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.8"/></svg></span> 仪表盘 <span class="badge" id="badge-health">-</span></div>
+      <div class="nav-item" onclick="switchView('recent',this)"><span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><polyline points="12 7.5 12 12 15 14"/><path d="M18.5 3.5l1.5 1.5"/></svg></span> 最近技能 <span class="badge" id="badge-recent">-</span></div>
       <div class="nav-item" onclick="switchView('sources',this)"><span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l9 5-9 5-9-5 9-5z"/><path d="M3 13l9 5 9-5"/></svg></span> 能力来源 <span class="badge" id="badge-sources">-</span></div>
       <div class="nav-item" onclick="switchView('skills',this)"><span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><path d="M3.3 7L12 12l8.7-5"/><path d="M12 22V12"/></svg></span> 当前目录技能 <span class="badge" id="badge-skills">-</span></div>
     </div>
@@ -108,6 +109,9 @@
         <div id="dash-global"></div>
         <div id="cat-card"></div>
       </div>
+
+      <!-- Recent Skills -->
+      <div class="view" id="view-recent"><div id="recent-list"></div></div>
 
       <!-- Skills -->
       <div class="view" id="view-skills">
@@ -196,6 +200,7 @@
 
 <script src="/static/app-core.js"></script>
 <script src="/static/skills-ui.js"></script>
+<script src="/static/recent.js"></script>
 <script src="/static/install.js"></script>
 <script src="/static/issues-cleanup.js"></script>
 <script src="/static/sources.js"></script>

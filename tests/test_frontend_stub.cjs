@@ -145,6 +145,7 @@ function makeFixtures(opts = {}) {
     '/api/governance-stats': { total_cleaned: 0, total_restored: 0 },
     '/api/cleanup-plan': { actions: [], summary: { total: 0 } },
     '/api/source-aggregations': { owners: [] },
+    '/api/recent-skills': { scope: 'active', days: 30, total: 1, returned: 1, counts: { d1: 1, d7: 1, d30: 1, all: 1 }, agents: [{ agent: 'Claude Code', count: 1 }], skills: [] },
     '/api/history': [],
   };
 }
@@ -258,8 +259,8 @@ function createSandbox(opts = {}) {
   return { ctx, nodes, storage, fetchCalls, flushMicrotasks, flushTimers };
 }
 
-test('index.html loads all 8 static JS files in order and boots cleanly with zero errors', async () => {
-  assert.equal(SCRIPT_FILES.length, 8);
+test('index.html loads all 9 static JS files in order and boots cleanly with zero errors', async () => {
+  assert.equal(SCRIPT_FILES.length, 9);
   const { ctx, nodes, fetchCalls, flushMicrotasks } = createSandbox();
   await flushMicrotasks();
 

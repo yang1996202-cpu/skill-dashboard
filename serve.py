@@ -203,6 +203,7 @@ class DashboardHandler(SkillRoutes, SourceRoutes, CleanupRoutes, ScanRoutes, Sys
         ("GET", "/api/understand"):             ("_serve_understanding", None),
         ("GET", "/api/source/skills"):          ("_list_source_skills", None),
         ("GET", "/api/search-skills"):          ("_search_skills", None),
+        ("GET", "/api/recent-skills"):          ("_recent_skills", None),
         ("GET", "/api/custom-sources"):         ("_get_custom_sources", None),
         ("GET", "/api/global-stats"):           ("_global_stats", None),
         ("GET", "/api/installed-plugins"):      ("_installed_plugins_api", None),

@@ -39,9 +39,12 @@ function switchView(v,el){
   $('view-'+v).classList.add('active');
   document.querySelectorAll('.nav-item').forEach(e=>e.classList.remove('active'));
   if(el)el.classList.add('active');
-  const titles={dashboard:'仪表盘',skills:'当前目录技能',install:'技能安装',sources:'能力来源',upstream:'上游检测',issues:'健康检测',trash:'垃圾站',history:'操作日志'};
+  const titles={dashboard:'仪表盘',recent:'最近技能',skills:'当前目录技能',install:'技能安装',sources:'能力来源',upstream:'上游检测',issues:'健康检测',trash:'垃圾站',history:'操作日志'};
   $('view-title').textContent=titles[v]||v;
   $('sidebar').classList.remove('open');
+  if(v==='recent'&&typeof renderRecentView==='function'){
+    renderRecentView();
+  }
   if(v==='sources'){
     renderSources();
     updateTargetSelector(false,'full');
@@ -506,6 +509,7 @@ async function loadData(){
   });
   fetch('/api/operation-stats').then(r=>r.json()).catch(()=>null).then(d=>{if(d){opStats=d;scheduleDashboardRender();}});
   fetch('/api/governance-stats').then(r=>r.json()).catch(()=>null).then(d=>{if(d){govStats=d;saveSwrSnapshot({govStats:d});scheduleDashboardRender();}});
+  if(typeof preloadRecentSkills==='function')preloadRecentSkills();
 
   await Promise.all([fastScanP,targetsP]);
 }

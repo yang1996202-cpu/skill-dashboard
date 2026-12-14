@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from skilldash.skill_search import group_by_agent, score_entry, search_skills, tokenize
+from skilldash.skill_search import group_by_agent, recent_skills, score_entry, search_skills, tokenize
 
 
 def _write_skill(root: Path, name: str, desc: str, fm_name: str = "") -> Path:
@@ -90,6 +90,36 @@ class TestSkillSearch(unittest.TestCase):
         s_exact = score_entry("git-sync", "sync repos", "git-sync", tokenize("git-sync"))
         s_desc = score_entry("helper", "runs git-sync daily", "git-sync", tokenize("git-sync"))
         self.assertGreater(s_exact, s_desc)
+
+    def test_recent_skills_sorts_newest_and_marks_in_current(self):
+        import time
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            dir_a = base / ".claude" / "skills"
+            dir_b = base / ".codex" / "skills"
+            s_old = _write_skill(dir_a, "old-skill", "Older skill")
+            s_new = _write_skill(dir_b, "new-skill", "Brand new skill")
+            now = time.time()
+            os.utime(s_old / "SKILL.md", (now - 10 * 86400, now - 10 * 86400))
+            os.utime(s_new / "SKILL.md", (now - 3600, now - 3600))
+
+            def fake_detail(p):
+                ag = "Claude Code" if str(p) == str(dir_a) else "Codex"
+                return {"agent": ag, "category": "user", "active": True}
+
+            with patch("skilldash.skill_search._dir_detail", side_effect=fake_detail):
+                res = recent_skills(days=30, scope="active", skill_dirs=[dir_a, dir_b], current_dir=str(dir_a))
+            self.assertEqual([s["name"] for s in res["skills"]], ["new-skill", "old-skill"])
+            self.assertFalse(res["skills"][0]["in_current"])
+            self.assertTrue(res["skills"][1]["in_current"])
+            self.assertEqual(res["counts"]["d1"], 1)
+            self.assertEqual(res["counts"]["d7"], 1)
+            self.assertEqual(res["counts"]["d30"], 2)
+
+            with patch("skilldash.skill_search._dir_detail", side_effect=fake_detail):
+                res_7d = recent_skills(days=7, scope="active", skill_dirs=[dir_a, dir_b], current_dir=str(dir_a))
+            self.assertEqual([s["name"] for s in res_7d["skills"]], ["new-skill"])
 
     def test_cli_help_runs_cleanly(self):
         cli = Path(__file__).resolve().parent.parent / "skills" / "skill-finder" / "scripts" / "find.py"

@@ -13,6 +13,7 @@ from __future__ import annotations
 import os
 import re
 import threading
+import time
 from pathlib import Path
 
 from skilldash.skill_parser import parse_frontmatter
@@ -109,6 +110,7 @@ def _read_entry(skill_dir: Path) -> dict | None:
         "fm_name": str(fm.get("name") or "").strip(),
         "description": " ".join(str(fm.get("description") or "").split()),
         "real": real,
+        "mtime": float(st.st_mtime),
     }
     with _CACHE_LOCK:
         _ENTRY_CACHE[key] = (sig, entry)
@@ -223,3 +225,116 @@ def group_by_agent(results: list[dict], current_agent: str = "") -> list[dict]:
             key=lambda kv: (0 if kv[0] == current_agent else 1, -max(i["score"] for i in kv[1])),
         )
     ]
+
+
+def recent_skills(*, days: int = 30, scope: str = "active", limit: int = 120,
+                  skill_dirs=None, current_dir: str = "") -> dict:
+    """List recently created/modified skills across all discovered roots, newest first.
+
+    Deduplicates symlink copies by real SKILL.md path (preferring current_dir, then active),
+    and reports `in_current` so the UI can offer selective cherry-picking into current_dir.
+    """
+    if skill_dirs is None:
+        from skilldash.discovery import _discover_skill_dirs
+        skill_dirs = _discover_skill_dirs()
+    home = str(Path.home())
+    cur_norm = str(Path(current_dir).expanduser().resolve()) if current_dir else ""
+    now = time.time()
+
+    by_real: dict[str, dict] = {}
+    for root in skill_dirs:
+        root = Path(root)
+        info = _dir_detail(root)
+        if scope == "active" and not info["active"]:
+            continue
+        try:
+            root_resolved = str(root.resolve())
+        except OSError:
+            root_resolved = str(root)
+        is_cur_root = bool(cur_norm and root_resolved == cur_norm)
+        try:
+            children = list(os.scandir(root))
+        except OSError:
+            continue
+        for child in children:
+            if child.name.startswith("."):
+                continue
+            entry = _read_entry(Path(child.path))
+            if entry is None:
+                continue
+            loc = {
+                "dir": str(root),
+                "rel": str(root).replace(home, "~", 1),
+                "agent": info["agent"],
+                "active": info["active"],
+                "category": info["category"],
+            }
+            prev = by_real.get(entry["real"])
+            if prev is None:
+                by_real[entry["real"]] = {
+                    "name": child.name,
+                    "description": entry["description"],
+                    "skill_dir": child.path,
+                    "skill_md": os.path.join(child.path, "SKILL.md"),
+                    "mtime": entry["mtime"],
+                    "in_current": is_cur_root,
+                    **loc,
+                    "copies": [],
+                }
+                continue
+            if is_cur_root:
+                prev["in_current"] = True
+            # Prefer active over inactive; keep non-current primary only if current not set,
+            # or prefer current_dir when active parity ties.
+            better = (loc["active"] and not prev["active"]) or (
+                loc["active"] == prev["active"] and is_cur_root and prev["dir"] != str(root)
+            )
+            if better:
+                old = {k: prev[k] for k in ("dir", "rel", "agent", "active", "category")}
+                prev.update(loc)
+                prev["name"] = child.name
+                prev["skill_dir"] = child.path
+                prev["skill_md"] = os.path.join(child.path, "SKILL.md")
+                prev["copies"].append(old)
+            else:
+                prev["copies"].append(loc)
+            if entry["mtime"] > prev["mtime"]:
+                prev["mtime"] = entry["mtime"]
+
+    all_items = sorted(by_real.values(), key=lambda h: (-h["mtime"], h["name"].lower()))
+    d1_cut, d7_cut, d30_cut = now - 86400, now - 7 * 86400, now - 30 * 86400
+    counts = {
+        "d1": sum(1 for h in all_items if h["mtime"] >= d1_cut),
+        "d7": sum(1 for h in all_items if h["mtime"] >= d7_cut),
+        "d30": sum(1 for h in all_items if h["mtime"] >= d30_cut),
+        "all": len(all_items),
+    }
+
+    if days and days > 0:
+        cutoff = now - days * 86400
+        filtered = [h for h in all_items if h["mtime"] >= cutoff]
+    else:
+        filtered = all_items
+
+    agent_counts: dict[str, int] = {}
+    for h in filtered:
+        agent_counts[h["agent"]] = agent_counts.get(h["agent"], 0) + 1
+    agents = [
+        {"agent": ag, "count": cnt}
+        for ag, cnt in sorted(agent_counts.items(), key=lambda kv: (-kv[1], kv[0].lower()))
+    ]
+
+    total = len(filtered)
+    sliced = filtered[:max(1, int(limit))]
+    for h in sliced:
+        h["copy_agents"] = sorted({c["agent"] for c in h["copies"] if c["agent"] != h["agent"]})
+
+    return {
+        "scope": scope,
+        "days": days,
+        "total": total,
+        "returned": len(sliced),
+        "counts": counts,
+        "agents": agents,
+        "skills": sliced,
+    }

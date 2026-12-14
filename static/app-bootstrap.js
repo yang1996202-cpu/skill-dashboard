@@ -160,6 +160,10 @@ async function switchTarget(path){
     }
     render({skipTargetFetch:true});
     applyTargetsSummaryToSidebar();
+    if(typeof invalidateRecentCache==='function'){
+      invalidateRecentCache();
+      if($('view-recent')?.classList.contains('active')&&typeof renderRecentView==='function')renderRecentView(true);
+    }
     saveSwrSnapshot({fastScan:d,targets:_targetsCache});
     toast(`已切换 (${d.duration_ms}ms)`);
     // Refresh global stats asynchronously

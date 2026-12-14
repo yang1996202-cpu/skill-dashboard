@@ -38,7 +38,8 @@
 | `/api/install/import` | POST | **导入 zip** body `{data:"<base64>"}` → 解压到当前 target，识别含 SKILL.md 的子目录自动安装 |
 | `/api/preview` | GET | 跨目录预览 skill 内容（?dir=xxx&name=xxx） |
 | `/api/understand` | GET | 单 skill 规则理解（?name=，可选 ?dir=） |
-| `/api/search-skills` | GET | 关键词搜索来源 skills |
+| `/api/search-skills` | GET | 跨目录搜索 skills（名称 + 描述打分，支持 `scope=active|all`） |
+| `/api/recent-skills` | GET | 跨全部应用按修改时间倒序列出最近 skill（支持 `days`/`scope`/`limit`，返回 `in_current` 供选择性摘取） |
 | `/api/cleanup-plan` | GET | 生成目录治理计划（dry-run） |
 | `/api/cleanup-execution-plan` | GET | 生成可执行形态的清理预案（仍是 dry-run） |
 | `/api/cleanup-execute` | POST | 将选中的清理候选移入项目垃圾站 |
