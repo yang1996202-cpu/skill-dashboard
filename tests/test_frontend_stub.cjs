@@ -258,8 +258,8 @@ function createSandbox(opts = {}) {
   return { ctx, nodes, storage, fetchCalls, flushMicrotasks, flushTimers };
 }
 
-test('index.html loads all 7 static JS files in order and boots cleanly with zero errors', async () => {
-  assert.equal(SCRIPT_FILES.length, 7);
+test('index.html loads all 8 static JS files in order and boots cleanly with zero errors', async () => {
+  assert.equal(SCRIPT_FILES.length, 8);
   const { ctx, nodes, fetchCalls, flushMicrotasks } = createSandbox();
   await flushMicrotasks();
 

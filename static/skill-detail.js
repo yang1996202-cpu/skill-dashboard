@@ -31,22 +31,33 @@ async function showSkill(name,dir,opts={}){
       }
     }catch(e){}
     const autoExpand=opts.autoExpandRecovery===true||(opts.autoExpandRecovery===undefined&&isUnknown);
-    $('modal-title').textContent=name;
-    $('modal-body').innerHTML=`<div style="font-family:-apple-system,sans-serif;color:var(--text);margin-bottom:12px">
+    const useDrawer=!!$('skill-drawer-overlay');
+    const titleEl=useDrawer?$('drawer-title'):$('modal-title');
+    const bodyEl=useDrawer?$('drawer-body'):$('modal-body');
+    const closeExpr=useDrawer?'closeSkillDrawer()':"$('modal').classList.add('hidden')";
+    if(titleEl)titleEl.textContent=name;
+    const subEl=$('drawer-sub');
+    if(subEl){
+      const rawDir=dir||scan?.target?.path||'';
+      subEl.textContent=rawDir?rawDir.replace(/^\/Users\/[^/]+/,'~')+'/'+name:'';
+    }
+    if(bodyEl)bodyEl.innerHTML=`<div style="font-family:var(--font);color:var(--text);margin-bottom:12px">
       <div style="display:flex;gap:8px;align-items:center;margin-bottom:10px;flex-wrap:wrap">
         <span style="font-size:12px;color:var(--text-muted)">分类: <strong style="color:var(--indigo)">${CAT_NAMES[cat]||cat}</strong></span>
         <span style="font-size:11px;color:var(--text-muted)">(${catLabel})</span>
         <select id="cat-edit" style="font-size:12px;padding:4px 8px;border-radius:6px;border:1px solid var(--border);background:var(--bg-card);color:var(--text);cursor:pointer"
-          onchange="setCategory('${esc(name)}',this.value);$('modal').classList.add('hidden')">
+          onchange="setCategory('${esc(name)}',this.value);${closeExpr}">
           <option value="" ${!categoryOverrides[name]?'selected':''}>自动分类</option>
           ${ALL_CATS.map(c=>`<option value="${c}" ${categoryOverrides[name]===c?'selected':''}>${CAT_NAMES[c]||c}</option>`).join('')}
         </select>
+        <span style="flex:1"></span>
+        ${!dir?`<button class="btn btn-sm" onclick="exportOneSkill('${esc(name)}')" title="导出为 zip">⬇ 导出</button>`:`<button class="btn btn-sm" onclick="closeSkillDrawer();switchAndShow('${esc(dir)}','${esc(name)}')" title="切换到该目录">切目录</button>`}
       </div>
-      <div style="font-size:11px;color:var(--text-muted);margin-bottom:10px;padding:5px 10px;background:var(--bg-card-alt);border-radius:6px;border:1px solid var(--border-subtle)">
+      <div style="font-size:11px;color:var(--text-muted);margin-bottom:10px;padding:6px 10px;background:var(--bg-card-alt);border-radius:6px;border:1px solid var(--border-subtle)">
         <span>来源: </span>${sourceInfo?`<strong style="color:${sourceInfo.source==='unknown'?'var(--amber)':'var(--accent)'}">${SOURCE_LABELS[sourceInfo.source]||sourceInfo.source}</strong>${sourceInfo.repo?' · <span style="font-family:var(--mono);font-size:10px">'+escapeHtml(sourceInfo.repo)+'</span>':''}`:'<span style="color:var(--text-muted)">扫描后显示(点"开始整理"检测来源)</span>'}
       </div>
       ${renderUnderstandingPanel(u)}
-      <pre style="white-space:pre-wrap;word-break:break-word;font-family:'SF Mono',monospace;font-size:11px;line-height:1.6;color:var(--text-dim);background:var(--bg-card-alt);padding:12px;border-radius:8px;border:1px solid var(--border);max-height:50vh;overflow-y:auto">${escapeHtml(d.preview||d.content||d.error||'(无内容)')}</pre>
+      <pre style="white-space:pre-wrap;word-break:break-word;font-family:'SF Mono',monospace;font-size:11px;line-height:1.65;color:var(--text-dim);background:var(--bg-card-alt);padding:12px;border-radius:8px;border:1px solid var(--border);max-height:56vh;overflow-y:auto">${escapeHtml(d.preview||d.content||d.error||'(无内容)')}</pre>
       <div style="margin-top:10px;border-top:1px solid var(--border-subtle);padding-top:8px">
         <div onclick="toggleRecoveryPanel()" style="cursor:pointer;font-size:12px;color:var(--accent);display:flex;align-items:center;gap:4px;user-select:none">
           <span id="rec-arrow">▶</span> 补上游来源
@@ -55,7 +66,12 @@ async function showSkill(name,dir,opts={}){
         <div id="rec-panel" style="display:none;margin-top:8px"></div>
       </div>
     </div>`;
-    $('modal').classList.remove('hidden');
+    if(useDrawer){
+      $('skill-drawer-overlay').classList.remove('hidden');
+      if(typeof setActiveDrawerSkill==='function')setActiveDrawerSkill(name,dir||'');
+    }else{
+      $('modal').classList.remove('hidden');
+    }
     // unknown skill(或外部主动调用)自动展开补来源面板,省一步点击
     if(autoExpand){
       // 双 rAF 确保 innerHTML 已 commit,再展开面板 + 滚到面板视野 + 自动搜索。
@@ -69,7 +85,13 @@ async function showSkill(name,dir,opts={}){
       }));
     }
   }
-  catch(e){$('modal-title').textContent=name;$('modal-body').textContent='加载失败';$('modal').classList.remove('hidden')}
+  catch(e){
+    if($('skill-drawer-overlay')){
+      $('drawer-title').textContent=name;$('drawer-body').textContent='加载失败';$('skill-drawer-overlay').classList.remove('hidden');
+    }else{
+      $('modal-title').textContent=name;$('modal-body').textContent='加载失败';$('modal').classList.remove('hidden');
+    }
+  }
 }
 /* ── 补来源(unknown skill 按内容搜回上游) ── */
 let _recoverCtx={name:'',dir:'',candidates:[]};
@@ -112,7 +134,7 @@ function ensureContentBox(){
   if(!box||box.dataset.inited)return;
   box.dataset.inited='1';
   const sk=skills.find(s=>s.name===_recoverCtx.name);
-  const pre=$('modal-body').querySelector('pre');
+  const pre=($('drawer-body')||$('modal-body'))?.querySelector('pre');
   const lines=[];
   const cleanRecover=l=>l.replace(/[*_`#>-]/g,' ').replace(/[（(][^)）]*[)）]/g,'').replace(/\s+/g,' ').trim();
   if(pre)(pre.textContent||'').split('\n').forEach(raw=>{const l=cleanRecover(raw);if(l&&l.length>=10&&l.length<=45&&!/^(name|description|allowed-?tools|license|---)/i.test(l))lines.push(l);});

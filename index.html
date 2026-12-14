@@ -56,6 +56,11 @@
         <span class="meta" id="last-update"></span>
       </div>
       <div class="topbar-right">
+        <button class="cmdk-trigger" id="cmdk-trigger" onclick="openCmdPalette()" title="跨所有目录快速查找 skill (⌘K 或 /)">
+          <span class="cmdk-trigger-icon">⌕</span>
+          <span class="cmdk-trigger-text">快速找 skill…</span>
+          <kbd>⌘K</kbd>
+        </button>
         <span class="theme-icon" id="theme-icon"></span>
         <button class="theme-toggle" onclick="toggleTheme()" title="切换主题"></button>
       </div>
@@ -64,6 +69,37 @@
     <div class="content">
       <div class="loader hidden" id="loading"><div class="spin"></div><div style="font-size:12px;color:var(--text-dim)">刷新中...</div></div>
       <div class="overlay hidden" id="modal" onclick="if(event.target===this)this.classList.add('hidden')"><div class="modal"><div class="modal-head"><h3 id="modal-title"></h3><button class="modal-x" onclick="$('modal').classList.add('hidden')">×</button></div><div class="modal-body" id="modal-body"></div></div></div>
+      <div class="drawer-overlay hidden" id="skill-drawer-overlay" onclick="if(event.target===this)closeSkillDrawer()">
+        <aside class="drawer-panel" id="skill-drawer" role="dialog" aria-modal="true">
+          <div class="drawer-head">
+            <div class="drawer-title-wrap">
+              <h3 id="drawer-title"></h3>
+              <div class="drawer-sub" id="drawer-sub"></div>
+            </div>
+            <div class="drawer-nav">
+              <button class="btn btn-sm" id="drawer-prev" onclick="navigateDrawerSkill(-1)" title="上一个 (↑)">↑</button>
+              <button class="btn btn-sm" id="drawer-next" onclick="navigateDrawerSkill(1)" title="下一个 (↓)">↓</button>
+              <button class="modal-x" onclick="closeSkillDrawer()" title="关闭 (Esc)">×</button>
+            </div>
+          </div>
+          <div class="drawer-body" id="drawer-body"></div>
+        </aside>
+      </div>
+      <div class="cmdk-overlay hidden" id="cmdk-overlay" onclick="if(event.target===this)closeCmdPalette()">
+        <div class="cmdk-panel" role="dialog" aria-modal="true" aria-label="全局搜索 skill">
+          <div class="cmdk-input-wrap">
+            <span class="cmdk-icon">⌕</span>
+            <input class="cmdk-input" id="cmdk-input" type="text" placeholder="跨全部目录搜索 skill 名称或描述…" autocomplete="off" oninput="onCmdPaletteInput(this.value)" onkeydown="onCmdPaletteKeydown(event)">
+            <kbd class="cmdk-esc" onclick="closeCmdPalette()">ESC</kbd>
+          </div>
+          <div class="cmdk-results" id="cmdk-results"></div>
+          <div class="cmdk-foot">
+            <span><kbd>↑</kbd><kbd>↓</kbd> 选择</span>
+            <span><kbd>↵</kbd> 预览详情</span>
+            <span><kbd>Esc</kbd> 关闭</span>
+          </div>
+        </div>
+      </div>
       <div class="toast" id="toast"></div>
 
       <!-- Dashboard -->
@@ -75,11 +111,29 @@
 
       <!-- Skills -->
       <div class="view" id="view-skills">
-        <div style="display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap;align-items:center">
-          <div class="search-wrap" style="flex:1;min-width:200px"><input class="search" id="search" placeholder="搜索 skill..." oninput="renderSkillsList()"></div>
-          <button class="btn btn-primary" onclick="goView('install')" title="去「技能安装」页安装新 skill">＋ 安装</button>
-          <button class="btn" onclick="exportAllSkills()">⬇ 导出</button>
-          <button class="btn" onclick="goView('install')">⬆ 导入</button>
+        <div id="skills-dir-bar" class="skills-dir-bar"></div>
+        <div class="skills-toolbar">
+          <div class="search-wrap skills-search-box">
+            <input class="search" id="search" placeholder="搜索当前目录 skill 名称、描述或场景…" oninput="onSkillsSearchInput(this.value)" onkeydown="if(event.key==='Escape'){this.value='';onSkillsSearchInput('')}">
+            <button class="search-clear hidden" id="search-clear" onclick="clearSkillsSearch()" title="清除搜索">×</button>
+          </div>
+          <div class="segmented-control" id="skills-scope-toggle" title="切换搜索范围">
+            <button class="btn btn-sm btn-primary" data-scope="local" onclick="setSkillsSearchScope('local')">当前目录</button>
+            <button class="btn btn-sm" data-scope="global" onclick="setSkillsSearchScope('global')">全部目录</button>
+          </div>
+          <div class="segmented-control" id="skills-view-toggle" title="切换排版密度">
+            <button class="btn btn-sm btn-primary" data-mode="card" onclick="setSkillsViewMode('card')">卡片</button>
+            <button class="btn btn-sm" data-mode="list" onclick="setSkillsViewMode('list')">列表</button>
+          </div>
+          <select class="skills-sort" id="skills-sort" onchange="setSkillsSort(this.value)" title="排序方式">
+            <option value="name">名称 A-Z</option>
+            <option value="category">按分类</option>
+          </select>
+          <div class="skills-toolbar-actions">
+            <button class="btn btn-primary" onclick="goView('install')" title="去「技能安装」页安装新 skill">＋ 安装</button>
+            <button class="btn" onclick="exportAllSkills()" title="打包导出当前目录全部 skill">⬇ 导出</button>
+            <button class="btn" onclick="goView('install')" title="导入 skill">⬆ 导入</button>
+          </div>
         </div>
         <div id="skills-list"></div>
       </div>
@@ -141,6 +195,7 @@
 </footer>
 
 <script src="/static/app-core.js"></script>
+<script src="/static/skills-ui.js"></script>
 <script src="/static/install.js"></script>
 <script src="/static/issues-cleanup.js"></script>
 <script src="/static/sources.js"></script>
