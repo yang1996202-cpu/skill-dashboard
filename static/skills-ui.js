@@ -152,9 +152,14 @@ function _renderCrossDirGroupsHtml(data,opts={}){
     </div>
     ${groups.map(g=>`<div class="skills-global-group">
       <div class="skills-global-ghead"><span>${escapeHtml(g.agent)}</span><span>${g.skills.length}</span></div>
-      ${g.skills.map(s=>`<div class="skills-global-row" onclick="showSkill('${esc(s.name)}','${esc(s.dir)}')" title="${esc(s.rel+'/'+s.name)}">
-        <span class="skills-global-row-name">${escapeHtml(s.name)}</span>
-        <span class="skills-global-row-rel">${escapeHtml(s.rel)}</span>
+      ${g.skills.map(s=>`<div class="skills-global-row" onclick="showSkill('${esc(s.name)}','${esc(s.dir)}')" title="${esc((s.description||'')+'\n'+s.rel+'/'+s.name)}">
+        <div style="flex:1;min-width:0">
+          <div style="display:flex;align-items:center;gap:8px;min-width:0">
+            <span class="skills-global-row-name">${escapeHtml(s.name)}</span>
+            <span class="skills-global-row-rel">${escapeHtml(s.rel)}</span>
+          </div>
+          ${s.description?`<div style="font-size:11px;color:var(--text-dim);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin-top:2px">${escapeHtml(s.description)}</div>`:''}
+        </div>
         <button class="btn btn-sm" onclick="event.stopPropagation();switchAndShow('${esc(s.dir)}','${esc(s.name)}')" title="切换到该目录并打开详情">切目录</button>
       </div>`).join('')}
     </div>`).join('')}
@@ -487,7 +492,7 @@ function _renderCmdPalette(){
     (_cmdkRemoteData.groups||[]).forEach(g=>{
       const items=(g.skills||[])
         .filter(s=>s.dir!==cur.path)
-        .map(s=>({name:s.name,dir:s.dir,rel:s.rel,desc:'',agent:g.agent,isLocal:false}));
+        .map(s=>({name:s.name,dir:s.dir,rel:s.rel,desc:s.description||'',agent:g.agent,isLocal:false}));
       if(items.length)remoteGroups.push({agent:g.agent,items});
     });
   }
@@ -518,7 +523,7 @@ function _renderCmdPalette(){
       html+=`<div class="cmdk-item${idx===_cmdkActiveIdx?' active':''}" data-idx="${idx}" onmouseenter="_cmdkSetActive(${idx})" onclick="pickCmdPaletteItem(${idx})">
         <div class="cmdk-item-main">
           <div class="cmdk-item-title"><span class="cmdk-item-name">${escapeHtml(item.name)}</span></div>
-          <div class="cmdk-item-sub">${escapeHtml(item.rel)}</div>
+          <div class="cmdk-item-sub">${item.desc?escapeHtml(item.desc)+' · ':''}${escapeHtml(item.rel)}</div>
         </div>
         <div class="cmdk-item-actions">
           <button class="btn btn-sm" onclick="event.stopPropagation();closeCmdPalette();switchAndShow('${esc(item.dir)}','${esc(item.name)}')">切目录</button>

@@ -262,70 +262,32 @@ class SourceRoutes:
         })
 
     def _search_skills(self):
-        """Lightweight cross-directory skill name search.
+        """Cross-directory skill search by name + description (offline keyword scoring).
 
-        Only matches skill directory names; does not read SKILL.md content.
-        Query: /api/search-skills?q=xxx&limit=50
+        Query: /api/search-skills?q=xxx&limit=50&scope=all|active
+        Shares skilldash.skill_search with the skill-finder CLI.
         """
+        from skilldash.skill_search import group_by_agent, search_skills
         query = parse_qs(urlparse(self.path).query)
-        q = (query.get("q", [""])[0] or "").strip().lower()
+        q = (query.get("q", [""])[0] or "").strip()
         try:
             limit = min(200, int(query.get("limit", ["50"])[0]))
         except ValueError:
             limit = 50
+        scope = "active" if query.get("scope", ["all"])[0] == "active" else "all"
         if len(q) < 2:
             self._json_response({"error": "query must be at least 2 characters"}, status=400)
             return
 
-        home = Path.home()
-        skill_dirs = _discover_skill_dirs()
-        current_target = self._current_target() or ""
-        current_agent = _agent_from_path(str(current_target)) if current_target else ""
-
-        results = []
-        total_matches = 0
-        for skills_dir in skill_dirs:
-            try:
-                for entry in sorted(skills_dir.iterdir()):
-                    if not _is_skill_entry(entry, include_broken=True):
-                        continue
-                    if q not in entry.name.lower():
-                        continue
-                    total_matches += 1
-                    if len(results) >= limit:
-                        continue
-                    rel = str(skills_dir).replace(str(home), "~")
-                    results.append({
-                        "name": entry.name,
-                        "dir": str(skills_dir),
-                        "rel": rel,
-                        "agent": _agent_from_path(str(skills_dir)),
-                        "category": _classify_skill_dir_detail(skills_dir).get("category", "unknown"),
-                        "scope": "project" if "/projects/" in rel else "global",
-                        "kind": _skill_entry_kind(entry),
-                    })
-            except (PermissionError, OSError):
-                continue
-            if len(results) >= limit:
-                break
-
-        grouped = {}
-        for r in results:
-            grouped.setdefault(r["agent"], []).append(r)
-
-        groups = [
-            {"agent": agent, "skills": skills}
-            for agent, skills in sorted(
-                grouped.items(),
-                key=lambda item: (0 if item[0] == current_agent else 1, -len(item[1]))
-            )
-        ]
-
+        current_target = str(self._current_target() or "")
+        current_agent = _agent_from_path(current_target) if current_target else ""
+        res = search_skills(q, scope=scope, limit=limit, current_dir=current_target)
         self._json_response({
             "q": q,
-            "total_matches": total_matches,
-            "returned": len(results),
-            "groups": groups,
+            "scope": scope,
+            "total_matches": res["total_matches"],
+            "returned": res["returned"],
+            "groups": group_by_agent(res["results"], current_agent),
         })
 
     def _get_custom_sources(self):
