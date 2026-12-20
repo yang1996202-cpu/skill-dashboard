@@ -293,21 +293,27 @@ class SourceRoutes:
     def _recent_skills(self):
         """List recently created/modified skills across all discovered roots, newest first.
 
-        Query: /api/recent-skills?days=30&scope=active|all&limit=120
+        Query: /api/recent-skills?days=7&min_days=0&scope=active|all&limit=150
         """
         from skilldash.skill_search import recent_skills
         query = parse_qs(urlparse(self.path).query)
         try:
-            days = max(0, min(3650, int(query.get("days", ["30"])[0])))
+            days = max(0, min(3650, int(query.get("days", ["7"])[0])))
         except ValueError:
-            days = 30
+            days = 7
         try:
-            limit = max(1, min(300, int(query.get("limit", ["120"])[0])))
+            min_days = max(0, min(3650, int(query.get("min_days", ["0"])[0])))
         except ValueError:
-            limit = 120
+            min_days = 0
+        try:
+            limit = max(1, min(500, int(query.get("limit", ["150"])[0])))
+        except ValueError:
+            limit = 150
         scope = "all" if query.get("scope", ["active"])[0] == "all" else "active"
         current_target = str(self._current_target() or "")
-        res = recent_skills(days=days, scope=scope, limit=limit, current_dir=current_target)
+        res = recent_skills(
+            days=days, min_days=min_days, scope=scope, limit=limit, current_dir=current_target
+        )
         self._json_response(res)
 
     def _get_custom_sources(self):

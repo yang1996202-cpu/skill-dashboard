@@ -937,7 +937,7 @@ async function browseSourceDir(safeId,path,head){
 }
 
 let srcSelectedSkills=new Set();
-let copyMode='symlink';
+let copyMode='copy';
 function setCopyMode(mode){copyMode=mode;}
 function renderBrowseDir(path,itemList,container){
   const installed=new Set(skills.map(s=>s.name));
@@ -952,9 +952,9 @@ function renderBrowseDir(path,itemList,container){
     <label style="font-size:10px;color:var(--text-dim);display:flex;align-items:center;gap:3px;cursor:pointer">
       <input type="checkbox" id="src-selall-${bId}" onchange="toggleAllSrcSkills(this.checked)" style="cursor:pointer"> 全选
     </label>
-    <select id="src-copy-mode-${bId}" onchange="setCopyMode(this.value)" title="同步方式：链接保持单一真相源，复制生成独立副本" style="font-size:10px;padding:1px 4px;border-radius:4px;border:1px solid var(--border);background:var(--bg);color:var(--text)">
-      <option value="symlink" ${copyMode==='symlink'?'selected':''}>🔗 链接</option>
-      <option value="copy" ${copyMode==='copy'?'selected':''}>📄 复制</option>
+    <select id="src-copy-mode-${bId}" onchange="setCopyMode(this.value)" title="同步方式：独立复制兼容所有 Agent 与沙箱，软链接保持单一真相源" style="font-size:10px;padding:1px 4px;border-radius:4px;border:1px solid var(--border);background:var(--bg);color:var(--text)">
+      <option value="copy" ${copyMode==='copy'?'selected':''}>📄 独立复制（推荐）</option>
+      <option value="symlink" ${copyMode==='symlink'?'selected':''}>🔗 软链接</option>
     </select>
     ${!isCurrentTarget&&!isCommands?`<button class="btn btn-sm btn-primary" id="src-batch-sync-${bId}" onclick="batchSyncSrcSkills()" disabled style="font-size:9px;padding:2px 6px">批量同步到当前目录</button>`:''}
     ${!isCommands?`<button class="btn btn-sm btn-danger" id="src-batch-del-${bId}" onclick="batchDeleteSrcSkills()" disabled style="font-size:9px;padding:2px 6px">批量删除</button>`:''}

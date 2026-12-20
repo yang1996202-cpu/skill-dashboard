@@ -191,8 +191,8 @@ class SkillRoutes:
     def _copy_skill(self):
         """Copy or link a skill from a local directory to the current target library.
 
-        Default mode is 'symlink' to keep a single source of truth. Pass mode='copy'
-        for an independent duplicate.
+        Default mode is 'copy' for universal compatibility across all Agent hosts
+        and sandboxes. Pass mode='symlink' for a single-source-of-truth link.
         """
         body = self._read_json()
         if not body:
@@ -202,7 +202,7 @@ class SkillRoutes:
         target = body.get("target", "") or self._current_target()
         skill_name = body.get("name", "")
         skill_name = self._validate_skill_name(skill_name)
-        mode = body.get("mode", "symlink")
+        mode = body.get("mode", "copy")
         if mode not in ("symlink", "copy"):
             self._json_response({"ok": False, "error": "mode 必须是 symlink 或 copy"}, 400)
             return

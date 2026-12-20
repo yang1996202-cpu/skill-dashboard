@@ -227,12 +227,18 @@ def group_by_agent(results: list[dict], current_agent: str = "") -> list[dict]:
     ]
 
 
-def recent_skills(*, days: int = 30, scope: str = "active", limit: int = 120,
+def recent_skills(*, days: int = 7, min_days: int = 0, scope: str = "active", limit: int = 150,
                   skill_dirs=None, current_dir: str = "") -> dict:
     """List recently created/modified skills across all discovered roots, newest first.
 
     Deduplicates symlink copies by real SKILL.md path (preferring current_dir, then active),
-    and reports `in_current` so the UI can offer selective cherry-picking into current_dir.
+    and reports `in_current` + `in_current_kind` so the UI can offer selective cherry-picking
+    or symlink-to-copy conversion into current_dir.
+
+    Window semantics (rolling from `now`):
+    - days > 0, min_days == 0: mtime >= now - days * 86400 (e.g. 24h, 7d)
+    - days > 0, min_days > 0:  now - days * 86400 <= mtime < now - min_days * 86400 (e.g. 8–30d)
+    - days == 0:               all time
     """
     if skill_dirs is None:
         from skilldash.discovery import _discover_skill_dirs
@@ -262,6 +268,7 @@ def recent_skills(*, days: int = 30, scope: str = "active", limit: int = 120,
             entry = _read_entry(Path(child.path))
             if entry is None:
                 continue
+            child_kind = "symlink" if child.is_symlink() else "entity"
             loc = {
                 "dir": str(root),
                 "rel": str(root).replace(home, "~", 1),
@@ -278,14 +285,14 @@ def recent_skills(*, days: int = 30, scope: str = "active", limit: int = 120,
                     "skill_md": os.path.join(child.path, "SKILL.md"),
                     "mtime": entry["mtime"],
                     "in_current": is_cur_root,
+                    "in_current_kind": child_kind if is_cur_root else "",
                     **loc,
                     "copies": [],
                 }
                 continue
             if is_cur_root:
                 prev["in_current"] = True
-            # Prefer active over inactive; keep non-current primary only if current not set,
-            # or prefer current_dir when active parity ties.
+                prev["in_current_kind"] = child_kind
             better = (loc["active"] and not prev["active"]) or (
                 loc["active"] == prev["active"] and is_cur_root and prev["dir"] != str(root)
             )
@@ -303,16 +310,24 @@ def recent_skills(*, days: int = 30, scope: str = "active", limit: int = 120,
 
     all_items = sorted(by_real.values(), key=lambda h: (-h["mtime"], h["name"].lower()))
     d1_cut, d7_cut, d30_cut = now - 86400, now - 7 * 86400, now - 30 * 86400
+    d1_cnt = sum(1 for h in all_items if h["mtime"] >= d1_cut)
+    d7_cnt = sum(1 for h in all_items if h["mtime"] >= d7_cut)
+    d30_cnt = sum(1 for h in all_items if h["mtime"] >= d30_cut)
     counts = {
-        "d1": sum(1 for h in all_items if h["mtime"] >= d1_cut),
-        "d7": sum(1 for h in all_items if h["mtime"] >= d7_cut),
-        "d30": sum(1 for h in all_items if h["mtime"] >= d30_cut),
+        "d1": d1_cnt,
+        "d7": d7_cnt,
+        "d8_30": max(0, d30_cnt - d7_cnt),
+        "d30": d30_cnt,
         "all": len(all_items),
     }
 
     if days and days > 0:
-        cutoff = now - days * 86400
-        filtered = [h for h in all_items if h["mtime"] >= cutoff]
+        low_cut = now - days * 86400
+        if min_days and 0 < min_days < days:
+            high_cut = now - min_days * 86400
+            filtered = [h for h in all_items if low_cut <= h["mtime"] < high_cut]
+        else:
+            filtered = [h for h in all_items if h["mtime"] >= low_cut]
     else:
         filtered = all_items
 
@@ -332,6 +347,8 @@ def recent_skills(*, days: int = 30, scope: str = "active", limit: int = 120,
     return {
         "scope": scope,
         "days": days,
+        "min_days": min_days,
+        "now": now,
         "total": total,
         "returned": len(sliced),
         "counts": counts,

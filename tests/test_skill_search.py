@@ -121,6 +121,12 @@ class TestSkillSearch(unittest.TestCase):
                 res_7d = recent_skills(days=7, scope="active", skill_dirs=[dir_a, dir_b], current_dir=str(dir_a))
             self.assertEqual([s["name"] for s in res_7d["skills"]], ["new-skill"])
 
+            with patch("skilldash.skill_search._dir_detail", side_effect=fake_detail):
+                res_8_30 = recent_skills(days=30, min_days=7, scope="active", skill_dirs=[dir_a, dir_b], current_dir=str(dir_a))
+            self.assertEqual([s["name"] for s in res_8_30["skills"]], ["old-skill"])
+            self.assertEqual(res_8_30["counts"]["d8_30"], 1)
+            self.assertEqual(res_8_30["skills"][0]["in_current_kind"], "entity")
+
     def test_cli_help_runs_cleanly(self):
         cli = Path(__file__).resolve().parent.parent / "skills" / "skill-finder" / "scripts" / "find.py"
         proc = subprocess.run(
