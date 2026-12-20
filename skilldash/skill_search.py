@@ -248,6 +248,16 @@ def recent_skills(*, days: int = 7, min_days: int = 0, scope: str = "active", li
     now = time.time()
 
     by_real: dict[str, dict] = {}
+    current_names: dict[str, str] = {}
+    if cur_norm and os.path.isdir(cur_norm):
+        try:
+            for c in os.scandir(cur_norm):
+                if c.name.startswith("."):
+                    continue
+                if (Path(c.path) / "SKILL.md").exists():
+                    current_names[c.name] = "symlink" if c.is_symlink() else "entity"
+        except OSError:
+            pass
     for root in skill_dirs:
         root = Path(root)
         info = _dir_detail(root)
@@ -309,6 +319,11 @@ def recent_skills(*, days: int = 7, min_days: int = 0, scope: str = "active", li
                 prev["mtime"] = entry["mtime"]
 
     all_items = sorted(by_real.values(), key=lambda h: (-h["mtime"], h["name"].lower()))
+    if current_names:
+        for h in all_items:
+            if not h["in_current"] and h["name"] in current_names:
+                h["in_current"] = True
+                h["in_current_kind"] = current_names[h["name"]]
     d1_cut, d7_cut, d30_cut = now - 86400, now - 7 * 86400, now - 30 * 86400
     d1_cnt = sum(1 for h in all_items if h["mtime"] >= d1_cut)
     d7_cnt = sum(1 for h in all_items if h["mtime"] >= d7_cut)

@@ -221,7 +221,7 @@ async function renderRecentView(force=false){
     <span style="font-size:11px;color:var(--text-muted)">摘取目标</span>
     <span class="skills-dir-name">${escapeHtml(cur.name||'当前目录')}</span>
     ${cur.rel?`<span class="skills-dir-path" onclick="copyPath('${esc(cur.path||cur.rel)}')" title="点击复制目标路径">${escapeHtml(cur.rel)}</span>`:''}
-    <button class="btn btn-sm" onclick="toggleTargetDropdown()" title="切换摘取目标目录">切换目录</button>
+    <button class="btn btn-sm" onclick="event.stopPropagation();toggleTargetDropdown()" title="切换摘取目标目录">切换目录</button>
     <span style="flex:1"></span>
     <label style="font-size:11px;color:var(--text-muted);display:inline-flex;align-items:center;gap:5px">同步方式
       <select class="skills-sort" style="padding:3px 6px;font-size:11px" onchange="setRecentCopyMode(this.value)">
@@ -257,10 +257,11 @@ async function renderRecentView(force=false){
     ${agents.slice(0,12).map(a=>`<button class="recent-pill${_recentAgent===a.agent?' active':''}" onclick="setRecentAgent('${esc(a.agent)}')">${escapeHtml(a.agent)} <b>${a.count}</b></button>`).join('')}
   </div>`:'';
 
+  const modeVerb=_recentCopyMode==='copy'?'复制':'软链';
   const batchBar=selPicks.length?`<div class="skills-batch-bar">
-    <span>已选 <strong>${selPicks.length}</strong> 个最近 skill → 摘取到 <strong>${escapeHtml(cur.name||'当前目录')}</strong></span>
+    <span>已选 <strong>${selPicks.length}</strong> 个最近 skill → ${modeVerb}到 <strong>${escapeHtml(cur.name||'当前目录')}</strong></span>
     <span style="flex:1"></span>
-    <button class="btn btn-sm btn-primary" onclick="batchCherryPickRecent()">＋ 批量摘取 (${selPicks.length})</button>
+    <button class="btn btn-sm btn-primary" onclick="batchCherryPickRecent()">＋ 批量${modeVerb} (${selPicks.length})</button>
     <button class="btn btn-sm" onclick="_recentSelected.clear();renderRecentView()">取消选择</button>
   </div>`:'';
 
@@ -294,7 +295,7 @@ async function renderRecentView(force=false){
             }else if(s.in_current){
               actionHtml='<span class="recent-in-current">✓ 已在当前</span>';
             }else{
-              actionHtml=`<button class="btn btn-sm btn-primary" onclick="event.stopPropagation();cherryPickRecentSkill('${esc(s.skill_dir)}','${esc(s.name)}',this)" title="以 ${_recentCopyMode==='copy'?'独立复制':'软链接'} 方式摘取到 ${esc(cur.name||'当前目录')}">＋ 摘取到当前</button>`;
+              actionHtml=`<button class="btn btn-sm btn-primary" onclick="event.stopPropagation();cherryPickRecentSkill('${esc(s.skill_dir)}','${esc(s.name)}',this)" title="以 ${_recentCopyMode==='copy'?'独立复制':'软链接'} 方式同步到 ${esc(cur.name||'当前目录')}">＋ ${modeVerb}到当前</button>`;
             }
             return `<div class="recent-item${isSel?' selected':''}" onclick="if(event.target.type!=='checkbox'&&!event.target.closest('button'))showSkill('${esc(s.name)}','${esc(s.dir)}')">
               <input type="checkbox" class="recent-item-check" ${isSel?'checked':''} ${s.in_current?'disabled title="已在当前目录中"':''} onclick="event.stopPropagation()" onchange="toggleRecentSelect('${esc(s.skill_dir)}')">

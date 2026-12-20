@@ -24,7 +24,7 @@ function renderSkillsDirBar(){
   bar.innerHTML=`
     <span class="skills-dir-name">${escapeHtml(cur.name||'当前目录')}</span>
     ${displayPath?`<span class="skills-dir-path" onclick="copyPath('${esc(cur.path||displayPath)}')" title="点击复制完整路径: ${esc(cur.path||displayPath)}">${escapeHtml(displayPath)}</span>`:''}
-    <button class="btn btn-sm" onclick="toggleTargetDropdown()" title="切换其他 Agent 或项目目录">切换目录</button>
+    <button class="btn btn-sm" onclick="event.stopPropagation();toggleTargetDropdown()" title="切换其他 Agent 或项目目录">切换目录</button>
     <span class="skills-dir-count">${skills.length} 个 skill</span>`;
 }
 
