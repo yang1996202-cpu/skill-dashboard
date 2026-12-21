@@ -131,6 +131,7 @@ def _dir_detail(skills_dir: Path) -> dict:
         "agent": _agent_from_path(key),
         "category": detail.get("category", "unknown"),
         "active": bool(_target_is_active(detail)),
+        "is_symlink_farm": bool(detail.get("is_symlink_farm")),
     }
     with _CACHE_LOCK:
         _DETAIL_CACHE[key] = info
@@ -229,11 +230,12 @@ def group_by_agent(results: list[dict], current_agent: str = "") -> list[dict]:
 
 def recent_skills(*, days: int = 7, min_days: int = 0, scope: str = "active", limit: int = 150,
                   skill_dirs=None, current_dir: str = "") -> dict:
-    """List recently created/modified skills across all discovered roots, newest first.
+    """List recently created/modified skills aggregated by skill name, newest first.
 
-    Deduplicates symlink copies by real SKILL.md path (preferring current_dir, then active),
-    and reports `in_current` + `in_current_kind` so the UI can offer selective cherry-picking
-    or symlink-to-copy conversion into current_dir.
+    Aggregates all copies/symlinks of the same skill name into one row with:
+    - `locations`: every app/dir where it is installed and its `kind` (`entity` | `symlink`)
+    - `target_apps`: core active user-root app directories for 1-click cherry-pick matrix
+    - `in_current` + `in_current_kind` for the locked/current target directory
 
     Window semantics (rolling from `now`):
     - days > 0, min_days == 0: mtime >= now - days * 86400 (e.g. 24h, 7d)
@@ -247,7 +249,9 @@ def recent_skills(*, days: int = 7, min_days: int = 0, scope: str = "active", li
     cur_norm = str(Path(current_dir).expanduser().resolve()) if current_dir else ""
     now = time.time()
 
-    by_real: dict[str, dict] = {}
+    by_name: dict[str, dict] = {}
+    app_roots: dict[str, dict] = {}  # agent -> primary user-root dir info
+
     current_names: dict[str, str] = {}
     if cur_norm and os.path.isdir(cur_norm):
         try:
@@ -255,9 +259,10 @@ def recent_skills(*, days: int = 7, min_days: int = 0, scope: str = "active", li
                 if c.name.startswith("."):
                     continue
                 if (Path(c.path) / "SKILL.md").exists():
-                    current_names[c.name] = "symlink" if c.is_symlink() else "entity"
+                    current_names[c.name.lower()] = "symlink" if c.is_symlink() else "entity"
         except OSError:
             pass
+
     for root in skill_dirs:
         root = Path(root)
         info = _dir_detail(root)
@@ -272,23 +277,30 @@ def recent_skills(*, days: int = 7, min_days: int = 0, scope: str = "active", li
             children = list(os.scandir(root))
         except OSError:
             continue
+
+        valid_count = 0
+        rel_root = str(root).replace(home, "~", 1)
         for child in children:
             if child.name.startswith("."):
                 continue
             entry = _read_entry(Path(child.path))
             if entry is None:
                 continue
+            valid_count += 1
             child_kind = "symlink" if child.is_symlink() else "entity"
             loc = {
                 "dir": str(root),
-                "rel": str(root).replace(home, "~", 1),
+                "rel": rel_root,
                 "agent": info["agent"],
                 "active": info["active"],
                 "category": info["category"],
+                "kind": child_kind,
+                "skill_dir": child.path,
             }
-            prev = by_real.get(entry["real"])
+            nkey = child.name.lower()
+            prev = by_name.get(nkey)
             if prev is None:
-                by_real[entry["real"]] = {
+                by_name[nkey] = {
                     "name": child.name,
                     "description": entry["description"],
                     "skill_dir": child.path,
@@ -296,34 +308,63 @@ def recent_skills(*, days: int = 7, min_days: int = 0, scope: str = "active", li
                     "mtime": entry["mtime"],
                     "in_current": is_cur_root,
                     "in_current_kind": child_kind if is_cur_root else "",
-                    **loc,
-                    "copies": [],
+                    "dir": str(root),
+                    "rel": rel_root,
+                    "agent": info["agent"],
+                    "active": info["active"],
+                    "category": info["category"],
+                    "kind": child_kind,
+                    "locations": [loc],
                 }
                 continue
+
+            # Deduplicate identical dir entry; otherwise append location
+            if not any(x["dir"] == loc["dir"] for x in prev["locations"]):
+                prev["locations"].append(loc)
             if is_cur_root:
                 prev["in_current"] = True
                 prev["in_current_kind"] = child_kind
-            better = (loc["active"] and not prev["active"]) or (
-                loc["active"] == prev["active"] and is_cur_root and prev["dir"] != str(root)
-            )
-            if better:
-                old = {k: prev[k] for k in ("dir", "rel", "agent", "active", "category")}
-                prev.update(loc)
-                prev["name"] = child.name
+            if not prev["description"] and entry["description"]:
+                prev["description"] = entry["description"]
+            # Prefer entity over symlink as canonical source dir; then active over inactive
+            prev_rank = (1 if prev["kind"] == "entity" else 0, 1 if prev["active"] else 0)
+            cur_rank = (1 if child_kind == "entity" else 0, 1 if info["active"] else 0)
+            if cur_rank > prev_rank:
+                prev["dir"] = str(root)
+                prev["rel"] = rel_root
+                prev["agent"] = info["agent"]
+                prev["active"] = info["active"]
+                prev["category"] = info["category"]
+                prev["kind"] = child_kind
                 prev["skill_dir"] = child.path
                 prev["skill_md"] = os.path.join(child.path, "SKILL.md")
-                prev["copies"].append(old)
-            else:
-                prev["copies"].append(loc)
             if entry["mtime"] > prev["mtime"]:
                 prev["mtime"] = entry["mtime"]
 
-    all_items = sorted(by_real.values(), key=lambda h: (-h["mtime"], h["name"].lower()))
-    if current_names:
-        for h in all_items:
-            if not h["in_current"] and h["name"] in current_names:
-                h["in_current"] = True
-                h["in_current_kind"] = current_names[h["name"]]
+        # Record user-root dirs as candidate target_apps (skip tiny/farm/builtin/plugin caches)
+        is_user_root = info["category"] == "user" and not info.get("is_symlink_farm")
+        if is_user_root and valid_count > 0:
+            ag = info["agent"]
+            prev_app = app_roots.get(ag)
+            if prev_app is None or valid_count > prev_app["count"] or is_cur_root:
+                app_roots[ag] = {
+                    "agent": ag,
+                    "dir": str(root),
+                    "rel": rel_root,
+                    "count": valid_count,
+                    "is_current": is_cur_root,
+                }
+
+    all_items = sorted(by_name.values(), key=lambda h: (-h["mtime"], h["name"].lower()))
+    for h in all_items:
+        nkey = h["name"].lower()
+        if not h["in_current"] and nkey in current_names:
+            h["in_current"] = True
+            h["in_current_kind"] = current_names[nkey]
+        h["entity_count"] = sum(1 for x in h["locations"] if x["kind"] == "entity")
+        h["symlink_count"] = sum(1 for x in h["locations"] if x["kind"] == "symlink")
+        h["copy_agents"] = sorted({x["agent"] for x in h["locations"] if x["agent"] != h["agent"]})
+
     d1_cut, d7_cut, d30_cut = now - 86400, now - 7 * 86400, now - 30 * 86400
     d1_cnt = sum(1 for h in all_items if h["mtime"] >= d1_cut)
     d7_cnt = sum(1 for h in all_items if h["mtime"] >= d7_cut)
@@ -348,16 +389,20 @@ def recent_skills(*, days: int = 7, min_days: int = 0, scope: str = "active", li
 
     agent_counts: dict[str, int] = {}
     for h in filtered:
-        agent_counts[h["agent"]] = agent_counts.get(h["agent"], 0) + 1
+        for ag in {x["agent"] for x in h["locations"]}:
+            agent_counts[ag] = agent_counts.get(ag, 0) + 1
     agents = [
         {"agent": ag, "count": cnt}
         for ag, cnt in sorted(agent_counts.items(), key=lambda kv: (-kv[1], kv[0].lower()))
     ]
 
+    target_apps = sorted(
+        app_roots.values(),
+        key=lambda a: (0 if a["is_current"] else 1, -a["count"], a["agent"].lower()),
+    )[:10]
+
     total = len(filtered)
     sliced = filtered[:max(1, int(limit))]
-    for h in sliced:
-        h["copy_agents"] = sorted({c["agent"] for c in h["copies"] if c["agent"] != h["agent"]})
 
     return {
         "scope": scope,
@@ -368,5 +413,6 @@ def recent_skills(*, days: int = 7, min_days: int = 0, scope: str = "active", li
         "returned": len(sliced),
         "counts": counts,
         "agents": agents,
+        "target_apps": target_apps,
         "skills": sliced,
     }

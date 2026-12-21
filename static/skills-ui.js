@@ -262,8 +262,8 @@ function renderSkillsList(){
       const cat=s.category||'other';
       const catColor=CAT_COLORS[cat]||'var(--indigo)';
       const issues=getSkillIssueTags(s.name);
-      const kindLabel=s.kind==='symlink'?'链接':s.kind==='broken_symlink'?'损坏':'';
-      const kindCls=s.kind==='symlink'?'k-symlink':s.kind==='broken_symlink'?'k-broken':'';
+      const kindLabel=s.kind==='symlink'?'🔗 软链':s.kind==='broken_symlink'?'损坏':'📦 实体';
+      const kindCls=s.kind==='symlink'?'is-symlink':s.kind==='broken_symlink'?'is-broken':'is-entity';
       const desc=s.description||s.understanding?.summary_zh||'';
       const isSel=selectedSkills.has(s.name);
       const isAct=activeName===s.name;
@@ -273,7 +273,7 @@ function renderSkillsList(){
         <span class="skill-list-desc" title="${esc(desc)}">${desc?escapeHtml(desc):'<span style="color:var(--text-muted)">暂无描述</span>'}</span>
         <span class="skill-list-meta">
           <span class="skill-cat-chip" style="--cat-c:${catColor};cursor:pointer" onclick="event.stopPropagation();toggleCatFilter('${esc(cat)}')">${catLabel(cat)}</span>
-          ${kindLabel?`<span class="kind ${kindCls}">${kindLabel}</span>`:''}
+          ${kindLabel?`<span class="kind-pill ${kindCls}">${kindLabel}</span>`:''}
           ${issues.map(t=>`<span style="font-size:10px;color:${t.color}" title="${esc(t.title)}">${t.icon}</span>`).join('')}
         </span>
         <button class="skill-card-export" onclick="event.stopPropagation();exportOneSkill('${esc(s.name)}')" title="导出为 zip">⬇</button>
@@ -286,8 +286,8 @@ function renderSkillsList(){
       const cat=s.category||'other';
       const catColor=CAT_COLORS[cat]||'var(--indigo)';
       const issues=getSkillIssueTags(s.name);
-      const kindLabel=s.kind==='symlink'?'链接':s.kind==='broken_symlink'?'损坏':'';
-      const kindCls=s.kind==='symlink'?'k-symlink':s.kind==='broken_symlink'?'k-broken':'';
+      const kindLabel=s.kind==='symlink'?'🔗 软链':s.kind==='broken_symlink'?'损坏':'📦 实体';
+      const kindCls=s.kind==='symlink'?'is-symlink':s.kind==='broken_symlink'?'is-broken':'is-entity';
       const desc=s.description||s.understanding?.summary_zh||'';
       const isSel=selectedSkills.has(s.name);
       const isAct=activeName===s.name;
@@ -295,7 +295,7 @@ function renderSkillsList(){
         <div class="skill-card-top">
           <input type="checkbox" class="skill-check" ${isSel?'checked':''} onclick="event.stopPropagation()" onchange="toggleSkillSelect('${esc(s.name)}')">
           <span class="skill-card-name" title="${esc(s.name)}">${escapeHtml(s.name)}</span>
-          ${kindLabel?`<span class="kind ${kindCls}">${kindLabel}</span>`:''}
+          ${kindLabel?`<span class="kind-pill ${kindCls}">${kindLabel}</span>`:''}
           ${issues.map(t=>`<span style="font-size:10px;color:${t.color}" title="${esc(t.title)}">${t.icon}</span>`).join('')}
         </div>
         <div class="skill-card-desc${desc?'':' empty-desc'}" title="${esc(desc)}">${desc?escapeHtml(desc):'暂无描述，点击查看 SKILL.md'}</div>
