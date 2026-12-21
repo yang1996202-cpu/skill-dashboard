@@ -1,14 +1,11 @@
-/* ── Recent Skills Timeline: Skill-Centric Multi-App Matrix & Cherry-Pick ── */
+/* ── Recent Skills Timeline: Skill-Centric Multi-App Matrix ── */
 
 let _recentWindow='7d'; // '24h' | '7d' | '8-30d' | 'all'
 let _recentScope='active'; // 'active' | 'all'
 let _recentAgent=''; // '' = all agents
 let _recentKindFilter='all'; // 'all' | 'entity' | 'symlink'
-let _recentLockCurrent=false; // false = all-apps matrix view; true = focus/lock current target dir
 let _recentQuery='';
-let _recentOnlyMissing=false;
 let _recentCopyMode=(typeof localStorage!=='undefined'&&localStorage.getItem('sd-recent-copy-mode-v2')==='symlink')?'symlink':'copy';
-let _recentSelected=new Set(); // skill_dir strings
 let _recentCache={}; // key -> {data, ts}
 let _recentLoading=false;
 const RECENT_CACHE_TTL=60*1000;
@@ -22,7 +19,6 @@ const RECENT_WINDOWS={
 
 function invalidateRecentCache(){
   _recentCache={};
-  _recentSelected.clear();
 }
 
 function _recentCacheKey(win,scope){
@@ -62,18 +58,11 @@ function setRecentWindow(win){
   if(!RECENT_WINDOWS[win])win='7d';
   _recentWindow=win;
   _recentAgent='';
-  _recentSelected.clear();
   renderRecentView();
 }
 function setRecentScope(scope){
   _recentScope=scope==='all'?'all':'active';
   _recentAgent='';
-  _recentSelected.clear();
-  renderRecentView();
-}
-function setRecentLockMode(locked){
-  _recentLockCurrent=!!locked;
-  if(!_recentLockCurrent){_recentOnlyMissing=false;_recentSelected.clear();}
   renderRecentView();
 }
 function setRecentKindFilter(kind){
@@ -82,10 +71,6 @@ function setRecentKindFilter(kind){
 }
 function setRecentAgent(agent){
   _recentAgent=(_recentAgent===agent)?'':agent;
-  renderRecentView();
-}
-function setRecentOnlyMissing(flag){
-  _recentOnlyMissing=!!flag;
   renderRecentView();
 }
 function setRecentCopyMode(mode){
@@ -119,12 +104,6 @@ function _timeBucketLabel(ts,nowSec){
   return '30 天前';
 }
 
-function toggleRecentSelect(skillDir){
-  if(_recentSelected.has(skillDir))_recentSelected.delete(skillDir);
-  else _recentSelected.add(skillDir);
-  renderRecentView();
-}
-
 async function syncRecentToApp(skillDir,name,targetDir,targetLabel,btn,overrideMode){
   const mode=overrideMode||_recentCopyMode;
   const oldText=btn?btn.textContent:'';
@@ -139,8 +118,7 @@ async function syncRecentToApp(skillDir,name,targetDir,targetLabel,btn,overrideM
     });
     const d=await r.json();
     if(!d.ok)throw new Error(d.error||'同步失败');
-    _recentSelected.delete(skillDir);
-    toast(`已${d.mode==='copy'?'独立复制':'软链接'} "${name}" 到 ${targetLabel||'当前目录'}`);
+    toast(`已${d.mode==='copy'?'独立复制':'软链接'} "${name}" 到 ${targetLabel||'目标目录'}`);
     invalidateRecentCache();
     invalidateTargetsCache();
     clearGlobalSearchCache();
@@ -152,64 +130,29 @@ async function syncRecentToApp(skillDir,name,targetDir,targetLabel,btn,overrideM
   }
 }
 
-async function batchCherryPickRecent(){
-  const key=_recentCacheKey(_recentWindow,_recentScope);
-  const data=_recentCache[key]?.data;
-  if(!data||!_recentSelected.size)return;
-  const picks=(data.skills||[]).filter(s=>_recentSelected.has(s.skill_dir)&&!s.in_current);
-  if(!picks.length){toast('没有可同步的 skill','error');return;}
-  const cur=typeof _currentTargetObj==='function'?_currentTargetObj():{name:'当前目录',path:''};
-  const modeLabel=_recentCopyMode==='copy'?'独立复制':'软链接';
-  if(!confirm(`确认将选中的 ${picks.length} 个 skill 以「${modeLabel}」方式同步到「${cur.name}」？\n\n${picks.map(p=>p.name).join(', ')}`))return;
-  let ok=0,fail=0;
-  for(const item of picks){
-    try{
-      const r=await fetch('/api/copy-skill',{
-        method:'POST',
-        headers:{'Content-Type':'application/json'},
-        body:JSON.stringify({src:item.skill_dir,name:item.name,mode:_recentCopyMode}),
-      });
-      const d=await r.json();
-      d.ok?ok++:fail++;
-    }catch{fail++;}
-  }
-  _recentSelected.clear();
-  toast(`已同步 ${ok} 个到 ${cur.name}${fail?`，${fail} 个失败`:''}`);
-  invalidateRecentCache();
-  invalidateTargetsCache();
-  clearGlobalSearchCache();
-  await loadData();
-  await renderRecentView(true);
-}
-
-function _renderAppMatrix(s,targetApps,curDir,locked){
+function _renderAppMatrix(s,targetApps){
   const locs=s.locations||[];
   const locByAgent=new Map();
   locs.forEach(l=>{
     const prev=locByAgent.get(l.agent);
-    // Prefer entity over symlink when same agent has multiple roots
     if(!prev||(l.kind==='entity'&&prev.kind!=='entity'))locByAgent.set(l.agent,l);
   });
   const modeVerb=_recentCopyMode==='copy'?'复制':'软链';
   const shownAgents=new Set();
   const pills=[];
 
-  // 1. Core user-root target apps (always visible for 1-click install / status glance)
   (targetApps||[]).forEach(app=>{
     shownAgents.add(app.agent);
     const loc=locByAgent.get(app.agent);
-    const isLockedApp=locked&&curDir&&app.dir===curDir;
-    const lockCls=isLockedApp?' is-locked':'';
     if(loc&&loc.kind==='entity'){
-      pills.push(`<span class="app-pill is-entity${lockCls}" onclick="event.stopPropagation()" title="实体目录 · ${esc(loc.rel+'/'+s.name)}">✓ 📦 ${escapeHtml(app.agent)}</span>`);
+      pills.push(`<span class="app-pill is-entity" onclick="event.stopPropagation()" title="实体目录 · ${esc(loc.rel+'/'+s.name)}">✓ 📦 ${escapeHtml(app.agent)}</span>`);
     }else if(loc&&loc.kind==='symlink'){
-      pills.push(`<button class="app-pill is-symlink${lockCls}" onclick="event.stopPropagation();syncRecentToApp('${esc(s.skill_dir)}','${esc(s.name)}','${esc(loc.dir)}','${esc(app.agent)}',this,'copy')" title="当前为软链接（${esc(loc.rel+'/'+s.name)}），点击一键转为独立实体复制">🔗 ${escapeHtml(app.agent)}</button>`);
+      pills.push(`<button class="app-pill is-symlink" onclick="event.stopPropagation();syncRecentToApp('${esc(s.skill_dir)}','${esc(s.name)}','${esc(loc.dir)}','${esc(app.agent)}',this,'copy')" title="当前为软链接（${esc(loc.rel+'/'+s.name)}），点击一键转为独立实体复制">🔗 ${escapeHtml(app.agent)}</button>`);
     }else{
-      pills.push(`<button class="app-pill is-missing${lockCls}" onclick="event.stopPropagation();syncRecentToApp('${esc(s.skill_dir)}','${esc(s.name)}','${esc(app.dir)}','${esc(app.agent)}',this)" title="未安装 · 点击以${modeVerb}方式同步到 ${esc(app.agent)} (${esc(app.rel)})">＋ ${escapeHtml(app.agent)}</button>`);
+      pills.push(`<button class="app-pill is-missing" onclick="event.stopPropagation();syncRecentToApp('${esc(s.skill_dir)}','${esc(s.name)}','${esc(app.dir)}','${esc(app.agent)}',this)" title="未安装 · 点击以${modeVerb}方式同步到 ${esc(app.agent)} (${esc(app.rel)})">＋ ${escapeHtml(app.agent)}</button>`);
     }
   });
 
-  // 2. Any extra installed agents not in top target_apps (e.g. builtin / plugin / project)
   locs.forEach(loc=>{
     if(shownAgents.has(loc.agent))return;
     shownAgents.add(loc.agent);
@@ -245,7 +188,6 @@ async function renderRecentView(force=false){
     _recentLoading=false;
   }
 
-  const cur=typeof _currentTargetObj==='function'?_currentTargetObj():{name:'当前目录',rel:'',path:''};
   const counts=data.counts||{d1:0,d7:0,d8_30:0,d30:0,all:0};
   const d8_30=counts.d8_30??Math.max(0,(counts.d30||0)-(counts.d7||0));
   const allSkills=data.skills||[];
@@ -260,9 +202,6 @@ async function renderRecentView(force=false){
     filtered=filtered.filter(s=>(s.entity_count||0)>0);
   }else if(_recentKindFilter==='symlink'){
     filtered=filtered.filter(s=>(s.symlink_count||0)>0);
-  }
-  if(_recentLockCurrent&&_recentOnlyMissing){
-    filtered=filtered.filter(s=>!s.in_current);
   }
   if(q){
     filtered=filtered.filter(s=>{
@@ -279,34 +218,11 @@ async function renderRecentView(force=false){
     (grouped[b]=grouped[b]||[]).push(s);
   });
 
-  const modeVerb=_recentCopyMode==='copy'?'复制':'软链';
-  const selPicks=_recentLockCurrent?filtered.filter(s=>_recentSelected.has(s.skill_dir)&&!s.in_current):[];
-
-  const targetBar=`<div class="skills-dir-bar">
-    <div class="segmented-control" title="全部视角可直接点任意应用胶囊分发；锁定目录适合批量同步到单一应用">
-      <button class="btn btn-sm ${!_recentLockCurrent?'btn-primary':''}" onclick="setRecentLockMode(false)">全部应用视角</button>
-      <button class="btn btn-sm ${_recentLockCurrent?'btn-primary':''}" onclick="setRecentLockMode(true)">锁定 · ${escapeHtml(cur.name||'当前目录')}</button>
-    </div>
-    ${_recentLockCurrent&&cur.rel?`<span class="skills-dir-path" onclick="copyPath('${esc(cur.path||cur.rel)}')" title="点击复制目标路径">${escapeHtml(cur.rel)}</span>`:''}
-    <button class="btn btn-sm" onclick="event.stopPropagation();toggleTargetDropdown()" title="切换锁定目标目录">切换目录</button>
-    <span style="flex:1"></span>
-    <span style="font-size:11px;color:var(--text-muted);display:inline-flex;align-items:center;gap:8px">
-      <span title="独立实体目录">📦 实体</span>
-      <span title="软链接（点击胶囊可一键转为实体复制）">🔗 软链</span>
-    </span>
-    <label style="font-size:11px;color:var(--text-muted);display:inline-flex;align-items:center;gap:5px">同步方式
-      <select class="skills-sort" style="padding:3px 6px;font-size:11px" onchange="setRecentCopyMode(this.value)">
-        <option value="copy" ${_recentCopyMode==='copy'?'selected':''}>📄 独立复制（推荐）</option>
-        <option value="symlink" ${_recentCopyMode==='symlink'?'selected':''}>🔗 软链接</option>
-      </select>
-    </label>
-  </div>`;
-
   const toolbar=`<div class="skills-toolbar">
     <div class="search-wrap skills-search-box">
-      <input class="search" id="recent-search" value="${esc(_recentQuery)}" placeholder="筛选当前时间段 skill 名称、描述或应用…" oninput="onRecentSearchInput(this.value)">
+      <input class="search" id="recent-search" value="${esc(_recentQuery)}" placeholder="搜索最近 skill 名称、描述或应用…" oninput="onRecentSearchInput(this.value)">
     </div>
-    <div class="segmented-control" title="点击直接查看对应时间段的 skill（无需手动往下划）">
+    <div class="segmented-control" title="点击直接查看对应时间段的 skill">
       <button class="btn btn-sm ${_recentWindow==='24h'?'btn-primary':''}" onclick="setRecentWindow('24h')">24h (${counts.d1})</button>
       <button class="btn btn-sm ${_recentWindow==='7d'?'btn-primary':''}" onclick="setRecentWindow('7d')">7 天 (${counts.d7})</button>
       <button class="btn btn-sm ${_recentWindow==='8-30d'?'btn-primary':''}" onclick="setRecentWindow('8-30d')">8–30 天 (${d8_30})</button>
@@ -321,9 +237,10 @@ async function renderRecentView(force=false){
       <button class="btn btn-sm ${_recentScope==='active'?'btn-primary':''}" onclick="setRecentScope('active')">可用+项目</button>
       <button class="btn btn-sm ${_recentScope==='all'?'btn-primary':''}" onclick="setRecentScope('all')">全部含库存</button>
     </div>
-    ${_recentLockCurrent?`<label style="font-size:11px;color:var(--text-dim);display:inline-flex;align-items:center;gap:4px;cursor:pointer;user-select:none;white-space:nowrap">
-      <input type="checkbox" ${_recentOnlyMissing?'checked':''} onchange="setRecentOnlyMissing(this.checked)" style="cursor:pointer"> 仅看 ${escapeHtml(cur.name||'当前')} 未装
-    </label>`:''}
+    <select class="skills-sort" style="padding:4px 7px;font-size:11px" onchange="setRecentCopyMode(this.value)" title="点应用胶囊同步时的默认方式">
+      <option value="copy" ${_recentCopyMode==='copy'?'selected':''}>📄 独立复制</option>
+      <option value="symlink" ${_recentCopyMode==='symlink'?'selected':''}>🔗 软链接</option>
+    </select>
     <button class="btn btn-sm" onclick="renderRecentView(true)" title="重新统计最新修改时间">🔄 刷新</button>
   </div>`;
 
@@ -331,13 +248,6 @@ async function renderRecentView(force=false){
   const agentPills=agents.length>1?`<div class="recent-agent-pills">
     <button class="recent-pill${!_recentAgent?' active':''}" onclick="setRecentAgent('')">全部应用 <b>${allSkills.length}</b></button>
     ${agents.slice(0,12).map(a=>`<button class="recent-pill${_recentAgent===a.agent?' active':''}" onclick="setRecentAgent('${esc(a.agent)}')">${escapeHtml(a.agent)} <b>${a.count}</b></button>`).join('')}
-  </div>`:'';
-
-  const batchBar=selPicks.length?`<div class="skills-batch-bar">
-    <span>已选 <strong>${selPicks.length}</strong> 个最近 skill → ${modeVerb}到 <strong>${escapeHtml(cur.name||'当前目录')}</strong></span>
-    <span style="flex:1"></span>
-    <button class="btn btn-sm btn-primary" onclick="batchCherryPickRecent()">＋ 批量${modeVerb} (${selPicks.length})</button>
-    <button class="btn btn-sm" onclick="_recentSelected.clear();renderRecentView()">取消选择</button>
   </div>`:'';
 
   let bodyHtml='';
@@ -361,7 +271,6 @@ async function renderRecentView(force=false){
         <div class="recent-group-head">${b} <span>${items.length} 个</span></div>
         <div class="recent-list-card">
           ${items.map(s=>{
-            const isSel=_recentSelected.has(s.skill_dir);
             const hasEntity=(s.entity_count||0)>0;
             const hasSym=(s.symlink_count||0)>0;
             const kindBadge=hasEntity&&hasSym
@@ -370,20 +279,8 @@ async function renderRecentView(force=false){
               ?`<span class="kind-pill is-entity" title="独立实体目录（${s.entity_count} 处）">📦 实体${s.entity_count>1?' ×'+s.entity_count:''}</span>`
               :`<span class="kind-pill is-symlink" title="当前仅以软链接存在（${s.symlink_count} 处）">🔗 仅软链</span>`;
 
-            let rightAction='';
-            if(_recentLockCurrent){
-              if(s.in_current&&s.in_current_kind==='symlink'){
-                rightAction=`<button class="btn btn-sm" onclick="event.stopPropagation();syncRecentToApp('${esc(s.skill_dir)}','${esc(s.name)}','${esc(cur.path)}','${esc(cur.name)}',this,'copy')" title="将 ${esc(cur.name)} 中的软链转为实体复制">转为复制</button>`;
-              }else if(s.in_current){
-                rightAction=`<span class="recent-in-current">✓ ${escapeHtml(cur.name||'当前')}已有</span>`;
-              }else{
-                rightAction=`<button class="btn btn-sm btn-primary" onclick="event.stopPropagation();syncRecentToApp('${esc(s.skill_dir)}','${esc(s.name)}','${esc(cur.path)}','${esc(cur.name)}',this)">＋ ${modeVerb}到 ${escapeHtml(cur.name||'当前')}</button>`;
-              }
-            }
-
-            const matrixHtml=_renderAppMatrix(s,targetApps,cur.path,_recentLockCurrent);
-            return `<div class="recent-item${isSel?' selected':''}" onclick="if(event.target.type!=='checkbox'&&!event.target.closest('button'))showSkill('${esc(s.name)}','${esc(s.dir)}')">
-              ${_recentLockCurrent?`<input type="checkbox" class="recent-item-check" ${isSel?'checked':''} ${s.in_current?'disabled title="已在当前锁定目录中"':''} onclick="event.stopPropagation()" onchange="toggleRecentSelect('${esc(s.skill_dir)}')">`:''}
+            const matrixHtml=_renderAppMatrix(s,targetApps);
+            return `<div class="recent-item" onclick="if(!event.target.closest('button'))showSkill('${esc(s.name)}','${esc(s.dir)}')">
               <div class="recent-item-main">
                 <div class="recent-item-head">
                   <span class="recent-item-name">${escapeHtml(s.name)}</span>
@@ -393,7 +290,6 @@ async function renderRecentView(force=false){
                 ${s.description?`<div class="recent-item-desc">${escapeHtml(s.description)}</div>`:''}
                 ${matrixHtml}
               </div>
-              ${rightAction?`<div class="recent-item-actions">${rightAction}</div>`:''}
             </div>`;
           }).join('')}
         </div>
@@ -403,7 +299,7 @@ async function renderRecentView(force=false){
 
   const prevFocus=opts.keepFocus&&document.activeElement?.id==='recent-search';
   const selStart=prevFocus?document.activeElement.selectionStart:null;
-  el.innerHTML=targetBar+toolbar+agentPills+batchBar+bodyHtml;
+  el.innerHTML=toolbar+agentPills+bodyHtml;
   if(prevFocus){
     const inp=$('recent-search');
     if(inp){inp.focus();if(selStart!==null)try{inp.setSelectionRange(selStart,selStart)}catch(e){}}
