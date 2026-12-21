@@ -45,7 +45,7 @@ async function _fetchRecentData(win=_recentWindow,scope=_recentScope,force=false
     return hit.data;
   }
   const cfg=RECENT_WINDOWS[win]||RECENT_WINDOWS['7d'];
-  const limit=win==='all'?300:180;
+  const limit=win==='all'?2000:300;
   const url=`/api/recent-skills?days=${cfg.days}&min_days=${cfg.minDays}&scope=${encodeURIComponent(scope)}&limit=${limit}`;
   const r=await fetch(url);
   const d=await r.json();
@@ -317,8 +317,8 @@ async function renderRecentView(force=false){
       <button class="btn btn-sm ${_recentKindFilter==='entity'?'btn-primary':''}" onclick="setRecentKindFilter('entity')">📦 实体</button>
       <button class="btn btn-sm ${_recentKindFilter==='symlink'?'btn-primary':''}" onclick="setRecentKindFilter('symlink')">🔗 含软链</button>
     </div>
-    <div class="segmented-control" title="筛选来源范围">
-      <button class="btn btn-sm ${_recentScope==='active'?'btn-primary':''}" onclick="setRecentScope('active')">当前可用</button>
+    <div class="segmented-control" title="可用+项目含各 Agent 活跃目录与 ~/projects 自建项目；全部含市场/缓存">
+      <button class="btn btn-sm ${_recentScope==='active'?'btn-primary':''}" onclick="setRecentScope('active')">可用+项目</button>
       <button class="btn btn-sm ${_recentScope==='all'?'btn-primary':''}" onclick="setRecentScope('all')">全部含库存</button>
     </div>
     ${_recentLockCurrent?`<label style="font-size:11px;color:var(--text-dim);display:inline-flex;align-items:center;gap:4px;cursor:pointer;user-select:none;white-space:nowrap">

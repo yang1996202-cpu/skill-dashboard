@@ -155,7 +155,7 @@ def search_skills(query: str, *, scope: str = "all", limit: int = 50,
     for root in skill_dirs:
         root = Path(root)
         info = _dir_detail(root)
-        if scope == "active" and not info["active"]:
+        if scope == "active" and not (info["active"] or info["category"] == "project"):
             continue
         try:
             children = list(os.scandir(root))
@@ -266,7 +266,7 @@ def recent_skills(*, days: int = 7, min_days: int = 0, scope: str = "active", li
     for root in skill_dirs:
         root = Path(root)
         info = _dir_detail(root)
-        if scope == "active" and not info["active"]:
+        if scope == "active" and not (info["active"] or info["category"] == "project"):
             continue
         try:
             root_resolved = str(root.resolve())

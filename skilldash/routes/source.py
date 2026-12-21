@@ -306,7 +306,7 @@ class SourceRoutes:
         except ValueError:
             min_days = 0
         try:
-            limit = max(1, min(500, int(query.get("limit", ["150"])[0])))
+            limit = max(1, min(2000, int(query.get("limit", ["150"])[0])))
         except ValueError:
             limit = 150
         scope = "all" if query.get("scope", ["active"])[0] == "all" else "active"
